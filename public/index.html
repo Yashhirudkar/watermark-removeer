@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cleanplate: video watermark remover</title>
+<style>
+:root{--bg:#eef1f4;--ink:#17222d;--mark:#d6246e;--line:#b8c2cc;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#17222d;--ink:#e8edf2;--mark:#ff5c9d;--line:#415263}}
+body{background:var(--bg);color:var(--ink);font:16px/1.5 "Trebuchet MS",sans-serif;max-width:760px;margin:auto;padding:24px 16px}
+h1{font-size:2.4rem;margin:0}
+section{border-top:1px solid var(--line);padding:16px 0}
+button,.dl,select{font:inherit;padding:10px 16px;border:2px solid var(--ink);background:var(--bg);color:inherit;margin:4px 8px 4px 0;display:inline-block;text-decoration:none}
+button,.dl{cursor:pointer}
+button:disabled{opacity:.4;cursor:default}
+#stage{position:relative;touch-action:none;user-select:none;cursor:crosshair}
+#stage img{width:100%;display:block}
+#sel{position:absolute;border:2px solid var(--mark);box-shadow:0 0 0 9999px #0007;pointer-events:none}
+#stage{overflow:hidden}
+progress{width:100%;accent-color:var(--mark)}
+#msg{color:var(--mark);min-height:1.5em}
+</style>
+<h1>Cleanplate</h1>
+<p>Remove a fixed watermark from your own video.</p>
+<section><label for="file">Video (MP4, MOV or AVI)</label><br><input id="file" type="file" accept=".mp4,.mov,.avi"></section>
+<section id="edit" hidden>
+  <p>Drag a box tightly around the watermark, or detect it.</p>
+  <div id="stage"><img id="frame" alt="Video frame" draggable="false"><div id="sel" hidden></div></div>
+  <p><label for="mode">Removal mode</label><br><select id="mode">
+    <option value="auto">Auto (Smart Unblend → Runware AI → Gemini → LaMa → delogo)</option>
+    <option value="unblend">Smart Unblend (FREE, instant — translucent logos/sparkle)</option>
+    <option value="runware">Runware AI only (Object Eraser, ~$0.0015–$0.003/edit)</option>
+    <option value="lama">Local LaMa AI (FREE, clean, offline CPU — slow on motion)</option>
+    <option value="ai">Gemini AI only (needs AI Studio billing)</option>
+    <option value="delogo">FFmpeg delogo (instant, blurry)</option>
+  </select></p>
+  <p><label><input id="rights" type="checkbox"> I own this video or have permission to remove this mark.</label></p>
+  <button id="detect">Detect watermark</button><button id="go">Remove watermark</button><button id="cancel" hidden>Cancel</button>
+</section>
+<progress id="bar" max="100" value="0" hidden></progress>
+<div id="msg" role="status"></div>
+<a id="dl" class="dl" hidden>Download video</a>
+<script>
+const $ = (id) => document.getElementById(id);
+let job, box, working = false;
+const say = (t) => ($('msg').textContent = t);
+const progress = (v) => { $('bar').hidden = false; $('bar').value = v; };
+const lock = (v) => { working = v; ['file', 'detect', 'go', 'mode'].forEach((i) => ($(i).disabled = v)); if (!v) $('cancel').hidden = true; };
+async function api(url, options) {
+  const res = await fetch(url, options);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Request failed');
+  return data;
+}
+function draw() {
+  const pc = (v, t) => (100 * v) / t + '%';
+  Object.assign($('sel').style, { left: pc(box.x, job.width), top: pc(box.y, job.height), width: pc(box.w, job.width), height: pc(box.h, job.height) });
+  $('sel').hidden = false;
+}
+$('file').onchange = () => {
+  const file = $('file').files[0];
+  if (!file) return;
+  const data = new FormData();
+  data.append('video', file);
+  const x = new XMLHttpRequest();
+  x.open('POST', '/api/upload');
+  x.responseType = 'json';
+  x.upload.onprogress = (e) => { progress((100 * e.loaded) / e.total); say(e.loaded < e.total ? 'Uploading' : 'Reading video'); };
+  x.onload = () => {
+    lock(false);
+    if (x.status !== 200) return say(x.response?.error || 'Upload failed');
+    job = x.response; box = null;
+    $('frame').src = `/api/jobs/${job.id}/preview`;
+    $('edit').hidden = false; $('sel').hidden = true; $('bar').hidden = true; say('');
+  };
+  x.onerror = () => { lock(false); say('Upload failed. Check that the server is running.'); };
+  lock(true); $('dl').hidden = true; $('edit').hidden = true;
+  x.send(data);
+};
+const point = (e) => {
+  const r = $('frame').getBoundingClientRect();
+  const clamp = (v) => Math.max(0, Math.min(1, v));
+  return [clamp((e.clientX - r.left) / r.width) * job.width, clamp((e.clientY - r.top) / r.height) * job.height];
+};
+let start;
+$('stage').onpointerdown = (e) => { if (!working) { start = point(e); $('stage').setPointerCapture(e.pointerId); } };
+$('stage').onpointermove = (e) => {
+  if (!start) return;
+  const [x, y] = point(e);
+  box = { x: Math.min(x, start[0]), y: Math.min(y, start[1]), w: Math.abs(x - start[0]), h: Math.abs(y - start[1]) };
+  draw();
+};
+$('stage').onpointerup = $('stage').onpointercancel = () => (start = null);
+$('detect').onclick = async () => {
+  lock(true); say('Looking for the watermark');
+  try { box = await api(`/api/jobs/${job.id}/detect`, { method: 'POST' }); draw(); say(`Detected with ${box.model}. Check the box, then remove the watermark.`); }
+  catch (e) { say(e.message); }
+  lock(false);
+};
+async function poll() {
+  try {
+    const s = await api(`/api/jobs/${job.id}`);
+    progress(s.progress); say(s.error || (s.note ? `${s.stage} — ${s.note}` : s.stage));
+    if (s.status === 'processing') return setTimeout(poll, 1500);
+    if (s.status === 'done') { $('dl').href = `/api/jobs/${job.id}/download`; $('dl').hidden = false; }
+    lock(false);
+  } catch (e) {
+    say(e.message);
+    if (e instanceof TypeError) setTimeout(poll, 3000); else lock(false);
+  }
+}
+$('go').onclick = async () => {
+  if (!box) return say('Select the watermark area first.');
+  lock(true); $('dl').hidden = true; $('cancel').hidden = false;
+  try {
+    await api(`/api/jobs/${job.id}/process`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ box, rights: $('rights').checked, mode: $('mode').value }) });
+    poll();
+  } catch (e) { say(e.message); lock(false); }
+};
+$('cancel').onclick = async () => {
+  if (!job) return;
+  $('cancel').disabled = true;
+  say('Cancelling...');
+  try { await api(`/api/jobs/${job.id}/cancel`, { method: 'POST' }); } catch {}
+  $('cancel').disabled = false;
+};
+</script>
+</html>
