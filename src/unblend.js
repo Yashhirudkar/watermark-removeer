@@ -2,6 +2,7 @@ const fs = require('fs/promises');
 const path = require('path');
 const sharp = require('sharp');
 const video = require('./video');
+const { verifyUnblendFrame } = require('./verify');
 
 function harmonicBg(rgb, w, h, iters = 140) {
   const bg = new Float32Array(w * h * 3);
@@ -173,26 +174,37 @@ function computeModel(sampleFrames, w, h, opts = {}) {
 
   const maskBin = new Uint8Array(hw);
   let maskCount = 0;
+  const threshold = opts.forceTrial ? 0.04 : 0.08;
   for (let p = 0; p < hw; p++) {
-    if (medA[p] >= 0.08) { maskBin[p] = 1; maskCount++; }
+    if (medA[p] >= threshold) { maskBin[p] = 1; maskCount++; }
   }
   const coverage = maskCount / hw;
-  if (coverage < 0.015 || coverage > 0.90) {
+  if (!opts.forceTrial && (coverage < 0.015 || coverage > 0.90)) {
     return { ok: false, reason: `mask coverage ${(coverage * 100).toFixed(1)}% outside translucent logo range` };
+  }
+  if (maskCount < 8) {
+    // When running a forced trial on an opaque/low-contrast mark, seed the inner box mask.
+    if (!opts.forceTrial) return { ok: false, reason: 'mask too small for unblending' };
+    for (let y = 10; y < h - 10; y++) {
+      for (let x = 10; x < w - 10; x++) {
+        maskBin[y * w + x] = 1;
+        maskCount++;
+      }
+    }
   }
 
   const active = [];
   for (let p = 0; p < hw; p++) if (maskBin[p]) active.push(medA[p]);
   active.sort((a, b) => a - b);
-  const medOpacity = quantile(active, 0.5);
-  if (medOpacity < 0.06 || medOpacity > 0.85) {
+  const medOpacity = active.length ? quantile(active, 0.5) : 0.25;
+  if (!opts.forceTrial && (medOpacity < 0.06 || medOpacity > 0.85)) {
     return { ok: false, reason: `estimated opacity ${medOpacity.toFixed(2)} not translucent` };
   }
 
   const alpha = new Float32Array(hw);
   const offset = new Float32Array(hw);
   let regPixels = 0;
-  const minSpread = useFrames.length >= 6 ? 500 : Infinity;
+  const minSpread = useFrames.length >= 6 ? 8000 : Infinity;
 
   for (let p = 0; p < hw; p++) {
     const fallbackA = medA[p];
@@ -264,7 +276,7 @@ function computeModel(sampleFrames, w, h, opts = {}) {
   const origEnergy = evalEnergy(false);
   const newEnergy = evalEnergy(true);
   const reduction = origEnergy > 1 ? 1 - newEnergy / origEnergy : 0;
-  if (reduction < 0.40) {
+  if (!opts.forceTrial && reduction < 0.40) {
     return { ok: false, reason: `not a clean translucent logo (edge reduction ${(reduction * 100).toFixed(0)}%)`, reduction };
   }
 
@@ -281,43 +293,154 @@ function computeModel(sampleFrames, w, h, opts = {}) {
   finalOp.sort((a, b) => a - b);
   const opacity = finalOp.length ? quantile(finalOp, 0.5) : medOpacity;
 
-  return { ok: true, alpha, offset, maskBin, maskInside, optIndices, seamIndices, seamSigma, bgMatchMax, logoVal, opacity, reduction, kind };
+  return { ok: true, alpha, offset, maskBin, maskInside, optIndices, seamIndices, seamSigma, bgMatchMax, logoVal, opacity, reduction, kind, pairs, isTrial: Boolean(opts.forceTrial && reduction < 0.40) };
 }
 
-function trainIrlsInverse(frames, initModel, w, h, epochs = 48) {
+// Compute SSIM between an image patch and reference background inside `maskInside`.
+function computeMaskedSsim(imgBuf, refBg, maskInside, w) {
+  if (!maskInside.length) return 1;
+  const C1 = (0.01 * 255) ** 2;
+  const C2 = (0.03 * 255) ** 2;
+  let sumX = 0, sumY = 0, n = 0;
+  for (const p of maskInside) {
+    const i = p * 3;
+    const x = 0.299 * imgBuf[i] + 0.587 * imgBuf[i + 1] + 0.114 * imgBuf[i + 2];
+    const y = 0.299 * refBg[i] + 0.587 * refBg[i + 1] + 0.114 * refBg[i + 2];
+    sumX += x; sumY += y; n++;
+  }
+  const mx = sumX / n, my = sumY / n;
+  let vx = 0, vy = 0, cov = 0;
+  for (const p of maskInside) {
+    const i = p * 3;
+    const x = (0.299 * imgBuf[i] + 0.587 * imgBuf[i + 1] + 0.114 * imgBuf[i + 2]) - mx;
+    const y = (0.299 * refBg[i] + 0.587 * refBg[i + 1] + 0.114 * refBg[i + 2]) - my;
+    vx += x * x; vy += y * y; cov += x * y;
+  }
+  vx /= n; vy /= n; cov /= n;
+  return ((2 * mx * my + C1) * (2 * cov + C2)) / ((mx * mx + my * my + C1) * (vx + vy + C2));
+}
+
+function evaluateUnblendTrial(sampleFrames, est, w, h, trained = null) {
+  const step = Math.max(1, Math.floor(sampleFrames.length / 8));
+  const picks = [];
+  for (let i = 0; i < sampleFrames.length && picks.length < 8; i += step) picks.push(sampleFrames[i]);
+  const iters = Math.min(80, Math.max(40, Math.max(w, h)));
+
+  let ssimBeforeSum = 0, ssimAfterSum = 0;
+  let edgeBeforeSum = 0, edgeAfterSum = 0;
+  let artBeforeSum = 0, artAfterSum = 0;
+  let artCountBefore = 0, artCountAfter = 0;
+
+  for (const raw of picks) {
+    const bg = harmonicBg(raw, w, h, iters);
+    const flt = unblendRawToFloat(raw, est.alpha, est.offset, w, h, trained);
+    const after = polishUnblended(flt, raw, est, w, h, []);
+
+    ssimBeforeSum += computeMaskedSsim(raw, bg, est.maskInside, w);
+    ssimAfterSum += computeMaskedSsim(after, bg, est.maskInside, w);
+
+    let eb = 0, ea = 0, en = 0;
+    for (const [p, q] of est.pairs) {
+      for (let c = 0; c < 3; c++) {
+        const db = raw[p * 3 + c] - raw[q * 3 + c];
+        const da = after[p * 3 + c] - after[q * 3 + c];
+        eb += db * db;
+        ea += da * da;
+        en++;
+      }
+    }
+    if (en) { edgeBeforeSum += eb / en; edgeAfterSum += ea / en; }
+
+    const aBefore = verifyUnblendFrame(raw, raw, est, w, h);
+    const aAfter = verifyUnblendFrame(raw, after, est, w, h);
+    artBeforeSum += aBefore.score;
+    artAfterSum += aAfter.score;
+    if (aBefore.hasArtifact) artCountBefore++;
+    if (aAfter.hasArtifact) artCountAfter++;
+  }
+
+  const N = Math.max(1, picks.length);
+  const ssimBefore = Number((ssimBeforeSum / N).toFixed(4));
+  const ssimAfter = Number((ssimAfterSum / N).toFixed(4));
+  const edgeBefore = Number((edgeBeforeSum / N).toFixed(2));
+  const edgeAfter = Number((edgeAfterSum / N).toFixed(2));
+  const artifactBefore = Number((artBeforeSum / N).toFixed(2));
+  const artifactAfter = Number((artAfterSum / N).toFixed(2));
+
+  const edgeImproved = edgeAfter < edgeBefore * 0.58;
+  const ssimPreserved = ssimAfter >= ssimBefore - 0.01;
+  const artifactImproved = artifactAfter <= 12 || artifactAfter < artifactBefore * 0.45;
+  const accepted =
+    (edgeImproved && ssimPreserved && artifactImproved) ||
+    (ssimAfter > ssimBefore + 0.12 && edgeAfter < edgeBefore * 0.65 && artifactAfter <= artifactBefore * 0.55);
+
+  return { accepted, ssimBefore, ssimAfter, edgeBefore, edgeAfter, artifactBefore, artifactAfter };
+}
+
+function evalBoundaryEnergy(frames, pairs, alpha, offset, trained = null) {
+  if (!frames?.length || !pairs?.length) return Infinity;
+  let sum = 0, cnt = 0;
+  const sArr = trained?.trained ? trained.s : null;
+  const tArr = trained?.trained ? trained.t : null;
+  for (const rgb of frames) {
+    for (const [p, q] of pairs) {
+      for (let c = 0; c < 3; c++) {
+        const vp = sArr
+          ? sArr[p * 3 + c] * rgb[p * 3 + c] + tArr[p * 3 + c]
+          : (alpha[p] > 0 ? (rgb[p * 3 + c] - offset[p]) / (1 - alpha[p]) : rgb[p * 3 + c]);
+        const vq = sArr
+          ? sArr[q * 3 + c] * rgb[q * 3 + c] + tArr[q * 3 + c]
+          : (alpha[q] > 0 ? (rgb[q * 3 + c] - offset[q]) / (1 - alpha[q]) : rgb[q * 3 + c]);
+        const d = vp - vq;
+        sum += d * d;
+        cnt++;
+      }
+    }
+  }
+  return cnt ? sum / cnt : Infinity;
+}
+
+function trainIrlsInverse(frames, initModel, w, h, epochs = 48, evalFrames = null) {
   const hw = w * h;
   const s = new Float32Array(hw * 3);
   const t = new Float32Array(hw * 3);
   const sPrior = new Float32Array(hw);
   const tPrior = new Float32Array(hw);
+  const active = [];
   for (let p = 0; p < hw; p++) {
     const a = initModel.alpha[p], b = initModel.offset[p];
     const sc = a > 0 ? 1 / (1 - a) : 1;
     const tr = a > 0 ? -b / (1 - a) : 0;
     sPrior[p] = sc;
     tPrior[p] = tr;
+    if (a > 0) active.push(p);
     for (let c = 0; c < 3; c++) { s[p * 3 + c] = sc; t[p * 3 + c] = tr; }
   }
-  if (epochs <= 0 || frames.length < 16 || !initModel.optIndices.length) return { s, t, trained: false };
+  if (epochs <= 0 || frames.length < 16 || !active.length) return { s, t, trained: false };
 
   const red = [], black = [];
-  for (const p of initModel.optIndices) {
+  for (const p of active) {
     const y = (p / w) | 0, x = p - y * w;
+    if (x < 2 || y < 2 || x >= w - 2 || y >= h - 2) continue;
     ((x + y) & 1 ? black : red).push(p);
   }
 
   const lr = 0.45;
-  const regS = 0.8;
-  const regT = 0.8 / (160 * 160);
+  const regS = 2.4;
+  const regT = regS / (160 * 160);
+  const isLight = initModel.logoVal === 255;
+  const tMin = isLight ? -1000 : -15;
+  const tMax = isLight ? 0 : 255;
+
   for (let ep = 0; ep < epochs; ep++) {
     for (const group of [red, black]) {
       for (const p of group) {
         const i = p * 3;
         const sp = sPrior[p], tp = tPrior[p];
-        for (let c = 0; c < 3; c++) {
-          let sxx = regS, sx = 0, sxy = 0, sy = 0, sw = regT + 1e-2;
-          for (let k = 0; k < frames.length; k++) {
-            const raw = frames[k];
+        let sxx = regS, sx = 0, sxy = 0, sy = 0, sw = regT;
+        for (let k = 0; k < frames.length; k++) {
+          const raw = frames[k];
+          for (let c = 0; c < 3; c++) {
             const x = raw[i + c];
             const ul = s[i - 3 + c] * raw[i - 3 + c] + t[i - 3 + c];
             const ur = s[i + 3 + c] * raw[i + 3 + c] + t[i + 3 + c];
@@ -330,19 +453,29 @@ function trainIrlsInverse(frames, initModel, w, h, epochs = 48) {
             const wgt = (r <= 1.8 ? 1 : 1.8 / r) / (1 + (edge / 10) ** 2);
             sxx += wgt * x * x; sx += wgt * x; sxy += wgt * x * y; sy += wgt * y; sw += wgt;
           }
-          const b1 = sxy + regS * sp;
-          const b2 = sy + regT * tp;
-          const det = sxx * sw - sx * sx;
-          if (Math.abs(det) > 1e-6) {
-            let sn = (b1 * sw - b2 * sx) / det;
-            let tn = (sxx * b2 - sx * b1) / det;
-            sn = Math.max(0.94, Math.min(2.1, sn));
-            tn = Math.max(-200, Math.min(200, tn));
-            s[i + c] = s[i + c] * (1 - lr) + sn * lr;
-            t[i + c] = t[i + c] * (1 - lr) + tn * lr;
-          }
+        }
+        const b1 = sxy + regS * sp;
+        const b2 = sy + regT * tp;
+        const det = sxx * sw - sx * sx;
+        if (Math.abs(det) > 1e-6) {
+          let sn = (b1 * sw - b2 * sx) / det;
+          let tn = (sxx * b2 - sx * b1) / det;
+          sn = Math.max(1.0, Math.min(5.0, sn));
+          tn = Math.max(tMin, Math.min(tMax, tn));
+          const ns = s[i] * (1 - lr) + sn * lr;
+          const nt = t[i] * (1 - lr) + tn * lr;
+          for (let c = 0; c < 3; c++) { s[i + c] = ns; t[i + c] = nt; }
         }
       }
+    }
+  }
+
+  // Only adopt IRLS parameters if they strictly improve boundary continuity across diverse frames.
+  if (evalFrames?.length && initModel.pairs?.length) {
+    const baseE = evalBoundaryEnergy(evalFrames, initModel.pairs, initModel.alpha, initModel.offset, null);
+    const trainedE = evalBoundaryEnergy(evalFrames, initModel.pairs, initModel.alpha, initModel.offset, { s, t, trained: true });
+    if (!(trainedE < baseE * 0.98)) {
+      return { s, t, trained: false };
     }
   }
   return { s, t, trained: true };
@@ -481,7 +614,7 @@ function matchBgColor(f, raw, maskBin, maskInside, w, h, maxShift = 16) {
       const i = p * 3;
       for (let c = 0; c < 3; c++) {
         const localDelta = Math.max(-maxShift, Math.min(maxShift, bgBlur[i + c] - fBlur[i + c]));
-        const corr = (med[c] * (1 - strength) * 0.5 + localDelta * strength) * cov;
+        const corr = (med[c] * (1 - strength) * 0.5 + localDelta * strength) * strength * cov;
         const v = f[i + c] + corr;
         f[i + c] = v <= 0 ? 0 : v >= 255 ? 255 : v;
       }
@@ -537,6 +670,8 @@ function unblendFrame(rgb, alpha, offset, w, h, seamIndices = [], seamSigma = 13
   }, w, h);
 }
 
+const detectRemainingArtifacts = verifyUnblendFrame;
+
 async function run(job, opts = {}) {
   const { input, dir, meta, box } = job;
   const r = unblendRegion(box, meta.width, meta.height, 10);
@@ -566,10 +701,16 @@ async function run(job, opts = {}) {
       samples.push(await sharp(path.join(frames, files[idx])).removeAlpha().raw().toBuffer());
     }
 
-    const est = computeModel(samples, r.w, r.h);
+    const est = computeModel(samples, r.w, r.h, { forceTrial: Boolean(opts.forceTrial) });
     if (!est.ok) {
       throw Object.assign(new Error(`Smart Unblend skipped: ${est.reason}`), { notTranslucent: true });
     }
+    job.maskCache = {
+      key: `${Math.floor(box.x)},${Math.floor(box.y)},${Math.ceil(box.w)},${Math.ceil(box.h)}@${r.x},${r.y},${r.w}x${r.h}`,
+      mask: new Uint8Array(est.maskBin),
+      source: 'unblend-alpha',
+      count: est.maskInside.length,
+    };
 
     const epochs = Number(process.env.IRLS_EPOCHS ?? 48);
     let trained = null;
@@ -581,15 +722,26 @@ async function run(job, opts = {}) {
         const idx = Math.round((i * (files.length - 1)) / (maxTrain - 1));
         trainFrames.push(await sharp(path.join(frames, files[idx])).removeAlpha().raw().toBuffer());
       }
-      const resTrain = trainIrlsInverse(trainFrames, est, r.w, r.h, epochs);
+      const resTrain = trainIrlsInverse(trainFrames, est, r.w, r.h, epochs, samples);
       if (resTrain.trained) trained = resTrain;
+    }
+
+    // Compare SSIM, edge continuity, and artifact score before/after Smart Unblend trial.
+    const trial = evaluateUnblendTrial(samples, est, r.w, r.h, trained);
+    if (trial.accepted) {
+      console.log('Smart Unblend accepted', trial);
+    } else {
+      console.log('Smart Unblend reverted', trial);
+      if (opts.requireAuto) {
+        throw Object.assign(new Error('Smart Unblend reverted'), { unblendReverted: true, trial });
+      }
     }
 
     const info = { raw: { width: r.w, height: r.h, channels: 3 } };
     const pct = Math.round(est.reduction * 100);
     const tone = est.logoVal === 255 ? 'light' : 'dark';
     const modeTag = trained ? `${tone} trained` : `${tone} ${est.kind}`;
-    const note = opts.requireAuto
+    let note = opts.requireAuto
       ? `Smart Unblend (${modeTag}, α=${est.opacity.toFixed(2)}, ${pct}% edge removed, $0)`
       : `${modeTag}, α=${est.opacity.toFixed(2)}, ${pct}% edge removed`;
 
@@ -605,6 +757,10 @@ async function run(job, opts = {}) {
       return cache.get(idx);
     };
 
+    const artifactIndices = [];
+    const artifactMasks = [];
+    const checkArtifacts = typeof opts.postInpaint === 'function';
+
     for (let i = 0; i < files.length; i++) {
       if (job.cancelled) throw Object.assign(new Error('Job cancelled.'), { cancelled: true });
       const cur = await loadFrame(i);
@@ -616,11 +772,40 @@ async function run(job, opts = {}) {
       const cleaned = polishUnblended(cur.flt, cur.raw, est, r.w, r.h, neighbors);
       cache.delete(i - 2);
       await sharp(cleaned, info).png().toFile(path.join(patches, files[i]));
+      if (checkArtifacts) {
+        const art = detectRemainingArtifacts(cur.raw, cleaned, est, r.w, r.h);
+        if (art.hasArtifact) {
+          artifactIndices.push(i);
+          artifactMasks.push(art.artifactMask);
+        }
+      }
       if (i % 10 === 0 || i === files.length - 1) {
         Object.assign(job, {
           stage: `Unblending frame ${i + 1} of ${files.length} (FREE · ${pct}% edge removed)`,
-          progress: 10 + Math.round(((i + 1) / files.length) * 70),
+          progress: 10 + Math.round(((i + 1) / files.length) * (checkArtifacts ? 55 : 70)),
         });
+      }
+    }
+
+    let polishedCount = 0;
+    if (checkArtifacts && artifactIndices.length > 0) {
+      const resPolish = await opts.postInpaint({
+        artifactIndices,
+        artifactMasks,
+        files,
+        r,
+        est,
+        patches,
+        input,
+        dir,
+        meta,
+      });
+      if (resPolish?.polished > 0) {
+        polishedCount = resPolish.polished;
+        job.method = 'unblend+lama';
+        job.model = `reverse-alpha-unblend+lama-${resPolish.precision || 'fp32'}`;
+        const regInfo = resPolish.regions ? `${resPolish.regions} region${resPolish.regions === 1 ? '' : 's'} / ` : '';
+        note += ` + LaMa cleanup (${regInfo}${polishedCount} frame${polishedCount === 1 ? '' : 's'}${resPolish.refined ? `, ${resPolish.refined} refined` : ''})`;
       }
     }
 
@@ -629,10 +814,17 @@ async function run(job, opts = {}) {
     await video.merge(input, meta, r, patches, path.join(dir, 'output.mp4'), (p) => {
       job.progress = 80 + Math.round(p * 19);
     });
-    return { opacity: est.opacity, reduction: est.reduction, kind: trained ? 'trained' : est.kind, logoVal: est.logoVal };
+    return {
+      opacity: est.opacity,
+      reduction: est.reduction,
+      kind: trained ? 'trained' : est.kind,
+      logoVal: est.logoVal,
+      artifactsFound: artifactIndices.length,
+      lamaPolished: polishedCount,
+    };
   } finally {
     await Promise.all([frames, patches].map((d) => fs.rm(d, { recursive: true, force: true })));
   }
 }
 
-module.exports = { run, computeModel, trainIrlsInverse, unblendFrame, unblendRegion };
+module.exports = { run, computeModel, trainIrlsInverse, unblendFrame, unblendRegion, detectRemainingArtifacts, evaluateUnblendTrial };

@@ -10,6 +10,7 @@ const ai = require('./src/ai');
 const processJob = require('./src/pipeline');
 const runware = require('./src/runware');
 const lama = require('./src/lama');
+const { detectWatermark } = require('./src/detect');
 
 const ROOT = path.join(__dirname, 'jobs');
 fs.rmSync(ROOT, { recursive: true, force: true });
@@ -55,18 +56,22 @@ app.post('/api/upload', upload.single('video'), wrap(async (req, res) => {
 
 app.get('/api/jobs/:id/preview', wrap(async (req, res) => res.sendFile(path.join(get(req).dir, 'preview.png'))));
 
+app.get('/api/jobs/:id/mask', wrap(async (req, res) => {
+  const file = path.join(get(req).dir, 'detect_mask.png');
+  if (!fs.existsSync(file)) throw fail(404, 'No detection mask available yet.');
+  res.sendFile(file);
+}));
+
 app.post('/api/jobs/:id/detect', wrap(async (req, res) => {
   const job = get(req);
-  const shots = [];
-  for (const [i, at] of [0.1, 0.5, 0.85].entries()) {
-    const file = path.join(job.dir, `d${i}.png`);
-    await video.snapshot(job.input, job.meta.duration * at, file);
-    shots.push(await fs.promises.readFile(file));
+  if (job.detection && req.body?.force !== true) {
+    return res.json({ ...job.detection, cached: true });
   }
-  const { box: b, model } = await ai.detect(shots);
-  if (!b) throw fail(422, 'No watermark found. Drag a box around it instead.');
-  const { width: W, height: H } = job.meta;
-  res.json({ x: (b[1] / 1000) * W, y: (b[0] / 1000) * H, w: ((b[3] - b[1]) / 1000) * W, h: ((b[2] - b[0]) / 1000) * H, model });
+  const detection = await detectWatermark(job, { jobId: req.params.id });
+  if (!detection) throw fail(422, 'No watermark found. Drag a box around it instead.');
+  job.detection = detection;
+  job.maskCache = null;
+  res.json(detection);
 }));
 
 let busy = false;
@@ -82,7 +87,10 @@ app.post('/api/jobs/:id/process', wrap(async (req, res) => {
   w = Math.min(W - x, Math.ceil(w)); h = Math.min(H - y, Math.ceil(h));
   if (w < 4 || h < 4) throw fail(400, 'The selected area is too small.');
   busy = true;
-  Object.assign(job, { box: { x, y, w, h }, mode, method: null, model: null, note: null, cost: 0, cancelled: false, status: 'processing', error: null });
+  if (job.box && (Math.floor(job.box.x) !== x || Math.floor(job.box.y) !== y || Math.ceil(job.box.w) !== w || Math.ceil(job.box.h) !== h)) {
+    job.maskCache = null;
+  }
+  Object.assign(job, { box: { x, y, w, h }, mode, method: null, model: null, note: null, verification: null, cost: 0, cancelled: false, status: 'processing', error: null });
   processJob(job)
     .then(() => Object.assign(job, {
       status: 'done',
@@ -139,17 +147,30 @@ setInterval(() => {
 
 const port = process.env.PORT || 3000;
 const server = app.listen(port, process.env.HOST || '127.0.0.1', () => {
+  const [primaryDetect, ...fallbackDetect] = ai.detectModels();
+  const deprecated = ai.deprecatedModelList();
   console.log(`Open http://localhost:${port}`);
-  console.log(`Detect models: ${ai.detectModels().join(' -> ')}`);
+  console.log(`Using default Gemini model: ${primaryDetect || 'none available'}`);
+  console.log('Fallback models:');
+  if (fallbackDetect.length) {
+    fallbackDetect.forEach((m, idx) => console.log(`  ${idx + 1}. ${m}`));
+  } else {
+    console.log('  (none)');
+  }
+  if (deprecated.detect.length) {
+    console.log(`Skipped deprecated detect models: ${deprecated.detect.join(', ')}`);
+  }
   const fallbacks = [
-    'smart-unblend',
-    ...(process.env.ALLOW_RUNWARE_FALLBACK !== 'false' && runware.configured() ? runware.models().map((m) => `runware:${m}`) : []),
-    ...ai.imageModels().map((m) => `gemini:${m}`),
-    ...(process.env.ALLOW_LAMA_FALLBACK !== 'false' && lama.available() ? ['lama-fp32-onnx'] : []),
-    ...(process.env.ALLOW_DELOGO_FALLBACK !== 'false' ? ['ffmpeg-delogo'] : []),
+    'gemini-detect (cached)',
+    'smart-unblend (translucent)',
+    'quality-verify',
+    ...(process.env.ALLOW_LAMA_FALLBACK !== 'false' && lama.available() ? ['lama-fp32-onnx (damaged regions, max 2 passes)'] : []),
+    'final-verify',
+    ...(process.env.ALLOW_DELOGO_FALLBACK !== 'false' ? ['ffmpeg-delogo (emergency)'] : []),
   ];
-  console.log(`Auto chain: ${fallbacks.join(' -> ')}`);
-  console.log(`Runware API: ${runware.configured() ? 'READY (' + runware.models().join(' -> ') + ')' : 'not configured'}`);
+  console.log(`Auto pipeline: ${fallbacks.join(' -> ')}`);
+  console.log(`Runware API: ${runware.available() ? 'READY (manual mode)' : `SKIPPED (${runware.disabledReason()})`}`);
+  console.log(`Gemini API: ${ai.configured() ? `READY (${ai.keyCount()} key${ai.keyCount() === 1 ? '' : 's'}, model caching & fallback enabled)` : 'not configured'}`);
   console.log(`Local LaMa ONNX: ${lama.available() ? 'READY (' + lama.modelPath() + ')' : 'not found'}`);
 });
 server.requestTimeout = 0;

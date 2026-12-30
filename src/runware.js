@@ -8,7 +8,24 @@ const DEFAULT_FALLBACKS = [
   'google:nano-banana@2.1',
 ];
 
+const NET_COOLDOWN_MS = 5 * 60 * 1000;
+let permanentlyDisabled = false;
+let disabledReasonText = null;
+let cooldownUntil = 0;
+
 const configured = () => Boolean((process.env.RUNWARE_API_KEY || '').trim());
+const available = () => configured() && !permanentlyDisabled && Date.now() >= cooldownUntil;
+const disabledReason = () => {
+  if (!configured()) return 'RUNWARE_API_KEY not configured';
+  if (permanentlyDisabled) return disabledReasonText || 'unavailable';
+  if (Date.now() < cooldownUntil) return disabledReasonText || 'temporarily unavailable after network failure';
+  return null;
+};
+const resetAvailability = () => {
+  permanentlyDisabled = false;
+  disabledReasonText = null;
+  cooldownUntil = 0;
+};
 
 function models() {
   const primary = (process.env.RUNWARE_MODEL || 'runware:300@1').trim();
@@ -146,6 +163,12 @@ async function callModel(token, task) {
 async function inpaint(cropBuf, box, size, skipModels) {
   const token = (process.env.RUNWARE_API_KEY || '').trim();
   if (!token) throw new Error('RUNWARE_API_KEY is missing. Add it to .env and restart.');
+  if (permanentlyDisabled) {
+    throw Object.assign(new Error(`Runware skipped: ${disabledReasonText}`), { hardQuota: true });
+  }
+  if (Date.now() < cooldownUntil) {
+    throw Object.assign(new Error(`Runware temporarily disabled: ${disabledReasonText}`), { hardQuota: false });
+  }
 
   const maskBuf = await makeBinaryMaskPng(box, size);
   const imgUri = `data:image/png;base64,${cropBuf.toString('base64')}`;
@@ -158,20 +181,39 @@ async function inpaint(cropBuf, box, size, skipModels) {
       const task = buildTask(model, imgUri, maskUri, box, size);
       try {
         const out = await callModel(token, task);
+        disabledReasonText = null;
+        cooldownUntil = 0;
         return { buffer: out.buffer, model, cost: out.cost };
       } catch (e) {
         const code = e.code || '';
-        if (isAuthCode(code, e.status)) throw Object.assign(e, { status: 401 });
-        if (isNoCreditCode(code)) throw Object.assign(e, { hardQuota: true });
+        if (isAuthCode(code, e.status)) {
+          permanentlyDisabled = true;
+          disabledReasonText = 'authentication failed';
+          console.warn('[runware] Disabled for this process (invalid API key / unauthorized).');
+          throw Object.assign(e, { status: 401, hardQuota: true });
+        }
+        if (isNoCreditCode(code)) {
+          permanentlyDisabled = true;
+          disabledReasonText = 'insufficient credits';
+          console.warn('[runware] Disabled for this process (insufficient credits).');
+          throw Object.assign(e, { hardQuota: true });
+        }
         if (isSkipCode(code, e.status)) {
           skipModels?.add(model);
           console.warn(`[runware] ${model} skipped (${code || e.status}): ${e.message}`);
           errors.push({ model, error: e, hardQuota: /InsufficientCredits/i.test(code) });
           break;
         }
-        if (attempt < 2) {
-          await new Promise((r) => setTimeout(r, 1500));
+        const isNetErr = !e.status || /timed out|ECONN|ENOTFOUND|EAI_AGAIN/i.test(e.message);
+        if (attempt < 2 && !isNetErr) {
+          await new Promise((r) => setTimeout(r, 1000));
           continue;
+        }
+        if (isNetErr) {
+          cooldownUntil = Date.now() + NET_COOLDOWN_MS;
+          disabledReasonText = `network failure (${e.message.slice(0, 60)})`;
+          console.warn(`[runware] Temporarily disabled for 5m after network failure: ${e.message}`);
+          throw Object.assign(e, { hardQuota: false });
         }
         console.warn(`[runware] ${model} failed (${code || e.status || e.message}), trying next fallback...`);
         errors.push({ model, error: e, hardQuota: false });
@@ -182,10 +224,14 @@ async function inpaint(cropBuf, box, size, skipModels) {
     throw Object.assign(new Error('No available Runware models left.'), { hardQuota: true });
   }
   const last = errors[errors.length - 1].error;
+  if (errors.every((x) => x.hardQuota)) {
+    permanentlyDisabled = true;
+    disabledReasonText = 'credits unavailable across all models';
+  }
   throw Object.assign(
     new Error(`All Runware models failed (${errors.map((x) => x.model).join(', ')}). Last error: ${last.message}`),
     { status: last.status, hardQuota: errors.every((x) => x.hardQuota) },
   );
 }
 
-module.exports = { configured, models, inpaint };
+module.exports = { configured, available, disabledReason, resetAvailability, models, inpaint };
