@@ -503,6 +503,72 @@ exports.inpaint = async (crop, box, size, previous, skipModels) => {
   return { buffer: value, model, keyIndex };
 };
 
+/**
+ * Microscopic restoration-only final touch-up pass after Local LaMa.
+ * Receives the LaMa-cleaned patch first, plus original frame and diagnostic maps.
+ * Strictly forbids regenerating, redrawing, altering colors/lighting/content, or editing outside the mask.
+ */
+exports.touchUp = async ({
+  basePatch,
+  origPatch,
+  binaryMask,
+  alphaMask,
+  diffMap,
+  artifactMap,
+  residualMap,
+  confidenceMap,
+  prevPatch,
+  nextPatch,
+  patchSize,
+  skipModels,
+}) => {
+  const instructions = [
+    `RESTORATION-ONLY FINAL TOUCH-UP PASS (${patchSize}x${patchSize} crop).`,
+    'Image 1 is the BASE IMAGE to polish (already cleaned by Local LaMa).',
+    'Image 2 is the original frame before cleanup (reference only — do NOT restore the watermark).',
+    'Image 3 is the binary watermark mask (white = original watermark location).',
+    'Image 4 is the REFINEMENT ALPHA MASK (white = ONLY allowed edit pixels, expanded <=2px).',
+    'Image 5 is the amplified difference map |original - LaMa|.',
+    'Image 6 is the remaining artifact map (white-patch, blur, texture-loss, seam, rim).',
+    'Image 7 is the residual watermark map (remaining logo fragments/halo/ghost edges).',
+    'Image 8 is the confidence map (brighter = higher certainty an artifact remains).',
+  ];
+  if (prevPatch) instructions.push('The next reference image is the cleaned previous frame for temporal consistency.');
+  if (nextPatch) instructions.push('The following reference image is the cleaned next frame for temporal consistency.');
+  instructions.push(
+    'TASK: Perform ONLY microscopic restoration strictly inside the white pixels of Image 4 (Refinement Alpha Mask).',
+    'Fix ONLY remaining watermark fragments, transparent logo residue, white sparkle remnants, compression artifacts, halos, ghost edges, blur, broken texture, incorrect blending, missing pixels, visible seams, patch borders, or tiny color mismatches.',
+    'STRICTLY FORBIDDEN: Do NOT regenerate, redraw, or redesign the image. Do NOT create new content or hallucinate details. Do NOT change colors, brightness, contrast, saturation, lighting, camera angle, perspective, composition, face, body, clothes, background, hair, eyes, or skin. Do NOT globally smooth, sharpen, upscale, crop, or resize. Leave every black pixel outside Image 4 100% identical to Image 1.',
+    `Return ONLY the restored ${patchSize}x${patchSize} image matching Image 1 pixel-for-pixel outside the white mask in Image 4.`,
+  );
+
+  const parts = [
+    img(basePatch),
+    img(origPatch),
+    img(binaryMask),
+    img(alphaMask),
+    img(diffMap),
+    img(artifactMap),
+    img(residualMap),
+    img(confidenceMap),
+  ];
+  if (prevPatch) parts.push(img(prevPatch));
+  if (nextPatch) parts.push(img(nextPatch));
+  parts.push({ text: instructions.join('\n') });
+
+  const { value, model, keyIndex } = await withFallback(imageModels(), skipModels, 'image', async (model, client) => {
+    const res = await client.models.generateContent({
+      model,
+      contents: parts,
+      config: { responseModalities: ['IMAGE'], imageConfig: { aspectRatio: '1:1' } },
+    });
+    const out = res.candidates?.[0]?.content?.parts?.find((p) => p.inlineData);
+    if (!out) throw new Error('Gemini touch-up returned no image (request may have been blocked).');
+    return Buffer.from(out.inlineData.data, 'base64');
+  });
+  return { buffer: value, model, keyIndex };
+};
+
 exports.configured = configured;
 exports.keyCount = keyCount;
 exports.getApiKeys = getApiKeys;

@@ -10,6 +10,7 @@ const ai = require('./src/ai');
 const processJob = require('./src/pipeline');
 const runware = require('./src/runware');
 const lama = require('./src/lama');
+const touchUp = require('./src/touchup');
 const { detectWatermark } = require('./src/detect');
 
 const ROOT = path.join(__dirname, 'jobs');
@@ -90,7 +91,7 @@ app.post('/api/jobs/:id/process', wrap(async (req, res) => {
   if (job.box && (Math.floor(job.box.x) !== x || Math.floor(job.box.y) !== y || Math.ceil(job.box.w) !== w || Math.ceil(job.box.h) !== h)) {
     job.maskCache = null;
   }
-  Object.assign(job, { box: { x, y, w, h }, mode, method: null, model: null, note: null, verification: null, cost: 0, cancelled: false, status: 'processing', error: null });
+  Object.assign(job, { box: { x, y, w, h }, mode, method: null, model: null, note: null, verification: null, touchUp: null, cost: 0, cancelled: false, status: 'processing', error: null });
   processJob(job)
     .then(() => Object.assign(job, {
       status: 'done',
@@ -119,8 +120,8 @@ app.post('/api/jobs/:id/cancel', wrap(async (req, res) => {
 }));
 
 app.get('/api/jobs/:id', wrap(async (req, res) => {
-  const { status, stage, progress, error, method, model, note, cost } = get(req);
-  res.json({ status, stage, progress, error, method, model, note, cost });
+  const { status, stage, progress, error, method, model, note, cost, touchUp: touchUpSummary } = get(req);
+  res.json({ status, stage, progress, error, method, model, note, cost, touchUp: touchUpSummary || null });
 }));
 
 app.get('/api/jobs/:id/download', wrap(async (req, res) => {
@@ -162,11 +163,14 @@ const server = app.listen(port, process.env.HOST || '127.0.0.1', () => {
   }
   const fallbacks = [
     'gemini-detect (cached)',
-    'smart-unblend (translucent)',
+    'corner+multiscale+temporal-mask',
+    'static-tracking',
+    'smart-unblend (if translucent)',
     'quality-verify',
-    ...(process.env.ALLOW_LAMA_FALLBACK !== 'false' && lama.available() ? ['lama-fp32-onnx (damaged regions, max 2 passes)'] : []),
+    ...(process.env.ALLOW_LAMA_FALLBACK !== 'false' && lama.available() ? ['lama-fp32-onnx (keyframes+optical-flow)'] : []),
+    'local-postprocess (14-stage)',
     'final-verify',
-    ...(process.env.ALLOW_DELOGO_FALLBACK !== 'false' ? ['ffmpeg-delogo (emergency)'] : []),
+    ...(touchUp.enabled() ? ['gemini-final-touchup (optional)'] : []),
   ];
   console.log(`Auto pipeline: ${fallbacks.join(' -> ')}`);
   console.log(`Runware API: ${runware.available() ? 'READY (manual mode)' : `SKIPPED (${runware.disabledReason()})`}`);

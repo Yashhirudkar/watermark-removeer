@@ -3,6 +3,7 @@ const path = require('path');
 const sharp = require('sharp');
 const video = require('./video');
 const { verifyUnblendFrame } = require('./verify');
+const { measureAllMetrics } = require('./postprocess');
 
 function harmonicBg(rgb, w, h, iters = 140) {
   const bg = new Float32Array(w * h * 3);
@@ -329,7 +330,7 @@ function evaluateUnblendTrial(sampleFrames, est, w, h, trained = null) {
   let ssimBeforeSum = 0, ssimAfterSum = 0;
   let edgeBeforeSum = 0, edgeAfterSum = 0;
   let artBeforeSum = 0, artAfterSum = 0;
-  let artCountBefore = 0, artCountAfter = 0;
+  let resWmSum = 0, texDiffSum = 0, gradDiffSum = 0, noiseDiffSum = 0, edgeContSum = 0, visScoreSum = 0;
 
   for (const raw of picks) {
     const bg = harmonicBg(raw, w, h, iters);
@@ -355,8 +356,14 @@ function evaluateUnblendTrial(sampleFrames, est, w, h, trained = null) {
     const aAfter = verifyUnblendFrame(raw, after, est, w, h);
     artBeforeSum += aBefore.score;
     artAfterSum += aAfter.score;
-    if (aBefore.hasArtifact) artCountBefore++;
-    if (aAfter.hasArtifact) artCountAfter++;
+
+    const m = measureAllMetrics(raw, after, est.maskBin, est.maskBin, w, h, { skipGhostCheck: false });
+    resWmSum += m.residualWatermarkScore;
+    texDiffSum += m.textureDifference;
+    gradDiffSum += m.gradientDifference;
+    noiseDiffSum += m.noiseDifference;
+    edgeContSum += m.edgeContinuity;
+    visScoreSum += m.visualPatchScore;
   }
 
   const N = Math.max(1, picks.length);
@@ -367,14 +374,47 @@ function evaluateUnblendTrial(sampleFrames, est, w, h, trained = null) {
   const artifactBefore = Number((artBeforeSum / N).toFixed(2));
   const artifactAfter = Number((artAfterSum / N).toFixed(2));
 
-  const edgeImproved = edgeAfter < edgeBefore * 0.58;
-  const ssimPreserved = ssimAfter >= ssimBefore - 0.01;
-  const artifactImproved = artifactAfter <= 12 || artifactAfter < artifactBefore * 0.45;
-  const accepted =
-    (edgeImproved && ssimPreserved && artifactImproved) ||
-    (ssimAfter > ssimBefore + 0.12 && edgeAfter < edgeBefore * 0.65 && artifactAfter <= artifactBefore * 0.55);
+  const residualWatermarkScore = Number((resWmSum / N).toFixed(3));
+  const textureDifference = Number((texDiffSum / N).toFixed(3));
+  const gradientDifference = Number((gradDiffSum / N).toFixed(3));
+  const noiseDifference = Number((noiseDiffSum / N).toFixed(3));
+  const edgeContinuity = Number((edgeContSum / N).toFixed(4));
+  const visualPatchScore = Number((visScoreSum / N).toFixed(4));
 
-  return { accepted, ssimBefore, ssimAfter, edgeBefore, edgeAfter, artifactBefore, artifactAfter };
+  // Strict 6-gate acceptance: NEVER accept Smart Unblend based only on SSIM.
+  const thresholds = {
+    residualWatermarkScore: Number(process.env.UNBLEND_MAX_RESIDUAL ?? 6.5),
+    textureDifference: Number(process.env.UNBLEND_MAX_TEXTURE_DIFF ?? 3.5),
+    gradientDifference: Number(process.env.UNBLEND_MAX_GRADIENT_DIFF ?? 4.5),
+    noiseDifference: Number(process.env.UNBLEND_MAX_NOISE_DIFF ?? 2.2),
+    edgeContinuity: Number(process.env.UNBLEND_MIN_EDGE_CONT ?? 0.72),
+    visualPatchScore: Number(process.env.UNBLEND_MIN_VISUAL_SCORE ?? 0.72),
+  };
+  const failedGates = [];
+  if (!(residualWatermarkScore < thresholds.residualWatermarkScore)) failedGates.push(`residual=${residualWatermarkScore}>=${thresholds.residualWatermarkScore}`);
+  if (!(textureDifference < thresholds.textureDifference)) failedGates.push(`textureDiff=${textureDifference}>=${thresholds.textureDifference}`);
+  if (!(gradientDifference < thresholds.gradientDifference)) failedGates.push(`gradDiff=${gradientDifference}>=${thresholds.gradientDifference}`);
+  if (!(noiseDifference < thresholds.noiseDifference)) failedGates.push(`noiseDiff=${noiseDifference}>=${thresholds.noiseDifference}`);
+  if (!(edgeContinuity > thresholds.edgeContinuity)) failedGates.push(`edgeCont=${edgeContinuity}<=${thresholds.edgeContinuity}`);
+  if (!(visualPatchScore > thresholds.visualPatchScore)) failedGates.push(`visualScore=${visualPatchScore}<=${thresholds.visualPatchScore}`);
+
+  const accepted = failedGates.length === 0;
+  return {
+    accepted,
+    failedGates,
+    residualWatermarkScore,
+    textureDifference,
+    gradientDifference,
+    noiseDifference,
+    edgeContinuity,
+    visualPatchScore,
+    ssimBefore,
+    ssimAfter,
+    edgeBefore,
+    edgeAfter,
+    artifactBefore,
+    artifactAfter,
+  };
 }
 
 function evalBoundaryEnergy(frames, pairs, alpha, offset, trained = null) {
@@ -470,12 +510,42 @@ function trainIrlsInverse(frames, initModel, w, h, epochs = 48, evalFrames = nul
     }
   }
 
-  // Only adopt IRLS parameters if they strictly improve boundary continuity across diverse frames.
+  // Evaluate interior smoothness on the flattest frames so IRLS never drifts interior brightness
+  // just to chase a slightly lower 2px boundary score.
   if (evalFrames?.length && initModel.pairs?.length) {
     const baseE = evalBoundaryEnergy(evalFrames, initModel.pairs, initModel.alpha, initModel.offset, null);
     const trainedE = evalBoundaryEnergy(evalFrames, initModel.pairs, initModel.alpha, initModel.offset, { s, t, trained: true });
     if (!(trainedE < baseE * 0.98)) {
       return { s, t, trained: false };
+    }
+    const flatEval = evalFrames
+      .map((rgb) => ({ rgb, rough: borderRoughness(rgb, w, h) }))
+      .sort((a, b) => a.rough - b.rough)
+      .slice(0, Math.min(8, evalFrames.length))
+      .map((x) => x.rgb);
+    const inside = initModel.maskInside || [];
+    if (flatEval.length && inside.length) {
+      const iters = Math.min(80, Math.max(40, Math.max(w, h)));
+      let baseInt = 0, trainInt = 0, cntInt = 0;
+      for (const rgb of flatEval) {
+        const bg = harmonicBg(rgb, w, h, iters);
+        for (let k = 0; k < inside.length; k += 2) {
+          const p = inside[k];
+          const i = p * 3;
+          const a = initModel.alpha[p], b = initModel.offset[p];
+          const inv = 1 - a;
+          for (let c = 0; c < 3; c++) {
+            const vb = a > 0 ? Math.max(0, Math.min(255, (rgb[i + c] - b) / inv)) : rgb[i + c];
+            const vt = Math.max(0, Math.min(255, s[i + c] * rgb[i + c] + t[i + c]));
+            baseInt += Math.abs(vb - bg[i + c]);
+            trainInt += Math.abs(vt - bg[i + c]);
+            cntInt++;
+          }
+        }
+      }
+      if (cntInt && trainInt > baseInt * 1.12) {
+        return { s, t, trained: false };
+      }
     }
   }
   return { s, t, trained: true };
@@ -612,9 +682,15 @@ function matchBgColor(f, raw, maskBin, maskInside, w, h, maxShift = 16) {
       if (!cov) continue;
       cov /= 9;
       const i = p * 3;
+      // Edge-aware damping: never smear bright wood/background correction across a sharp object edge.
+      const localGrad = (
+        Math.abs(f[i + 3] - f[i - 3]) + Math.abs(f[i + 4] - f[i - 2]) + Math.abs(f[i + 5] - f[i - 1]) +
+        Math.abs(f[i + w * 3] - f[i - w * 3]) + Math.abs(f[i + w * 3 + 1] - f[i - w * 3 + 1]) + Math.abs(f[i + w * 3 + 2] - f[i - w * 3 + 2])
+      ) / 6;
+      const edgeKeep = 1 / (1 + (localGrad / 14) ** 2);
       for (let c = 0; c < 3; c++) {
         const localDelta = Math.max(-maxShift, Math.min(maxShift, bgBlur[i + c] - fBlur[i + c]));
-        const corr = (med[c] * (1 - strength) * 0.5 + localDelta * strength) * strength * cov;
+        const corr = (med[c] * (1 - strength) * 0.5 + localDelta * strength) * strength * cov * edgeKeep;
         const v = f[i + c] + corr;
         f[i + c] = v <= 0 ? 0 : v >= 255 ? 255 : v;
       }
@@ -795,6 +871,7 @@ async function run(job, opts = {}) {
         files,
         r,
         est,
+        frames,
         patches,
         input,
         dir,
@@ -806,6 +883,37 @@ async function run(job, opts = {}) {
         job.model = `reverse-alpha-unblend+lama-${resPolish.precision || 'fp32'}`;
         const regInfo = resPolish.regions ? `${resPolish.regions} region${resPolish.regions === 1 ? '' : 's'} / ` : '';
         note += ` + LaMa cleanup (${regInfo}${polishedCount} frame${polishedCount === 1 ? '' : 's'}${resPolish.refined ? `, ${resPolish.refined} refined` : ''})`;
+      }
+      // Part 4: Primary completely local 14-stage post-processing restoration (NO Gemini required).
+      if (typeof opts.postProcess === 'function') {
+        const ppRes = await opts.postProcess({
+          artifactIndices,
+          artifactMasks,
+          files,
+          r,
+          est,
+          frames,
+          patches,
+          meta,
+        });
+        if (ppRes?.processed > 0) {
+          note += ` + Local post-process (${ppRes.kept} kept, ${ppRes.reverted} reverted)`;
+        }
+      }
+      // Part 5: Optional Gemini Final Touch-Up ONLY if opted in and quota exists.
+      if (typeof opts.postTouchUp === 'function' && polishedCount > 0) {
+        const touchSummary = await opts.postTouchUp({
+          artifactIndices,
+          files,
+          r,
+          est,
+          frames,
+          patches,
+          meta,
+        });
+        if (touchSummary?.attempted > 0) {
+          note += ` + Gemini Touch-Up (${touchSummary.accepted} accepted, ${touchSummary.rejected} kept LaMa)`;
+        }
       }
     }
 

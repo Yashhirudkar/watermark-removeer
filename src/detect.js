@@ -362,6 +362,184 @@ function mapMontageBoxToFrame(normBox, montage) {
   };
 }
 
+// Morphological 3x3 erosion/dilation helpers for binary mask refinement.
+function morphOp(mask, w, h, kind) {
+  const out = new Uint8Array(w * h);
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      let hit = kind === 'erode' ? 1 : 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const val = mask[(y + dy) * w + (x + dx)] > 0 ? 1 : 0;
+          if (kind === 'erode' && !val) { hit = 0; break; }
+          if (kind === 'dilate' && val) { hit = 1; break; }
+        }
+        if ((kind === 'erode' && !hit) || (kind === 'dilate' && hit)) break;
+      }
+      out[y * w + x] = hit ? 255 : 0;
+    }
+  }
+  return out;
+}
+
+// Flood-fill from outer border so any enclosed interior hole inside a logo becomes solid 255.
+function fillHoles(mask, w, h) {
+  const hw = w * h;
+  const outside = new Uint8Array(hw);
+  const stack = [];
+  for (let x = 0; x < w; x++) {
+    if (!mask[x]) { outside[x] = 1; stack.push(x); }
+    const b = (h - 1) * w + x;
+    if (!mask[b]) { outside[b] = 1; stack.push(b); }
+  }
+  for (let y = 1; y < h - 1; y++) {
+    const l = y * w;
+    const r = y * w + w - 1;
+    if (!mask[l]) { outside[l] = 1; stack.push(l); }
+    if (!mask[r]) { outside[r] = 1; stack.push(r); }
+  }
+  while (stack.length) {
+    const p = stack.pop();
+    const py = (p / w) | 0;
+    const px = p - py * w;
+    if (px > 0 && !mask[p - 1] && !outside[p - 1]) { outside[p - 1] = 1; stack.push(p - 1); }
+    if (px < w - 1 && !mask[p + 1] && !outside[p + 1]) { outside[p + 1] = 1; stack.push(p + 1); }
+    if (py > 0 && !mask[p - w] && !outside[p - w]) { outside[p - w] = 1; stack.push(p - w); }
+    if (py < h - 1 && !mask[p + w] && !outside[p + w]) { outside[p + w] = 1; stack.push(p + w); }
+  }
+  const out = new Uint8Array(hw);
+  for (let p = 0; p < hw; p++) out[p] = (mask[p] || !outside[p]) ? 255 : 0;
+  return out;
+}
+
+// Connected component filtering + nearby component merge (rejects specks, thin hair, compression noise).
+function filterAndMergeComponents(mask, w, h, { minArea = 16, maxAspect = 7.5, mergeGap = 6 } = {}) {
+  const hw = w * h;
+  const seen = new Uint8Array(hw);
+  const stack = [];
+  const kept = [];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const start = y * w + x;
+      if (!mask[start] || seen[start]) continue;
+      seen[start] = 1;
+      stack.push(start);
+      const pixels = [];
+      let x0 = x, x1 = x, y0 = y, y1 = y;
+      while (stack.length) {
+        const p = stack.pop();
+        const py = (p / w) | 0;
+        const px = p - py * w;
+        pixels.push(p);
+        if (px < x0) x0 = px;
+        if (px > x1) x1 = px;
+        if (py < y0) y0 = py;
+        if (py > y1) y1 = py;
+        if (px > 0 && mask[p - 1] && !seen[p - 1]) { seen[p - 1] = 1; stack.push(p - 1); }
+        if (px < w - 1 && mask[p + 1] && !seen[p + 1]) { seen[p + 1] = 1; stack.push(p + 1); }
+        if (py > 0 && mask[p - w] && !seen[p - w]) { seen[p - w] = 1; stack.push(p - w); }
+        if (py < h - 1 && mask[p + w] && !seen[p + w]) { seen[p + w] = 1; stack.push(p + w); }
+      }
+      const bw = x1 - x0 + 1;
+      const bh = y1 - y0 + 1;
+      const aspect = Math.max(bw / bh, bh / bw);
+      const fill = pixels.length / (bw * bh);
+      // Reject isolated image noise specks, thin hair/scratch lines, and sparse motion-blur streaks.
+      if (pixels.length < minArea || aspect > maxAspect || fill < 0.06) continue;
+      kept.push({ x0, y0, x1: x1 + 1, y1: y1 + 1, pixels });
+    }
+  }
+
+  // Merge nearby valid components belonging to the same watermark.
+  let merged = true;
+  while (merged && kept.length > 1) {
+    merged = false;
+    for (let i = 0; i < kept.length && !merged; i++) {
+      for (let j = i + 1; j < kept.length; j++) {
+        const a = kept[i], b = kept[j];
+        const near = a.x0 - mergeGap <= b.x1 && b.x0 - mergeGap <= a.x1 && a.y0 - mergeGap <= b.y1 && b.y0 - mergeGap <= a.y1;
+        if (near) {
+          a.x0 = Math.min(a.x0, b.x0); a.y0 = Math.min(a.y0, b.y0);
+          a.x1 = Math.max(a.x1, b.x1); a.y1 = Math.max(a.y1, b.y1);
+          a.pixels.push(...b.pixels);
+          kept.splice(j, 1);
+          merged = true;
+          break;
+        }
+      }
+    }
+  }
+
+  const out = new Uint8Array(hw);
+  for (const comp of kept) for (const p of comp.pixels) out[p] = 255;
+  return out;
+}
+
+// Compute pixel count helper.
+function countMask(mask) {
+  let c = 0;
+  for (let p = 0; p < mask.length; p++) if (mask[p] > 0) c++;
+  return c;
+}
+
+/**
+ * Part 1 mask refinement pipeline:
+ * Raw Mask -> Opening -> Closing -> Hole Filling -> Connected Component Filtering -> Component Merge.
+ * Produces rawMask, cleanMask, finalMask, and exact coverage statistics.
+ */
+function refineBinaryMask(rawMask, W, H, box) {
+  const bx = Math.max(0, Math.floor(box.x));
+  const by = Math.max(0, Math.floor(box.y));
+  const bw = Math.min(W - bx, Math.max(1, Math.ceil(box.w)));
+  const bh = Math.min(H - by, Math.max(1, Math.ceil(box.h)));
+  const rawPixels = countMask(rawMask);
+
+  // Extract ROI sub-mask for ultra-fast morphology (even on 4K frames!).
+  const sub = new Uint8Array(bw * bh);
+  for (let y = 0; y < bh; y++) {
+    for (let x = 0; x < bw; x++) {
+      sub[y * bw + x] = rawMask[(by + y) * W + (bx + x)] > 0 ? 255 : 0;
+    }
+  }
+
+  // Opening (erode -> dilate) removes isolated noise & thin hair strands.
+  const opened = morphOp(morphOp(sub, bw, bh, 'erode'), bw, bh, 'dilate');
+  // Closing (dilate -> erode) seals broken watermark strokes/gaps.
+  const closed = morphOp(morphOp(opened, bw, bh, 'dilate'), bw, bh, 'erode');
+  // Connected component filtering removes stray compression blocks / noise / reflections.
+  const cleanSub = filterAndMergeComponents(closed, bw, bh);
+  // Hole filling seals interior holes inside solid logos.
+  let finalSub = fillHoles(cleanSub, bw, bh);
+
+  // Guard: if aggressive opening wiped out a tiny low-opacity mark, retain the raw box mask.
+  let finalSubPixels = countMask(finalSub);
+  if (finalSubPixels < Math.max(12, Math.floor(bw * bh * 0.03))) {
+    finalSub = sub;
+    finalSubPixels = countMask(finalSub);
+  }
+
+  const cleanMask = new Uint8Array(W * H);
+  const finalMask = new Uint8Array(W * H);
+  let noiseRemoved = 0;
+  for (let y = 0; y < bh; y++) {
+    for (let x = 0; x < bw; x++) {
+      const idx = (by + y) * W + (bx + x);
+      cleanMask[idx] = cleanSub[y * bw + x];
+      finalMask[idx] = finalSub[y * bw + x];
+      if (rawMask[idx] > 0 && finalMask[idx] === 0) noiseRemoved++;
+    }
+  }
+  const finalPixels = countMask(finalMask);
+  const coveragePct = Number(((finalPixels / Math.max(1, bw * bh)) * 100).toFixed(2));
+  return { rawMask, cleanMask, finalMask, rawPixels, noiseRemoved, finalPixels, coveragePct };
+}
+
+async function saveBinaryMaskPng(mask, W, H, outPath) {
+  const buf = Buffer.allocUnsafe(W * H);
+  for (let p = 0; p < W * H; p++) buf[p] = mask[p] > 0 ? 255 : 0;
+  await sharp(buf, { raw: { width: W, height: H, channels: 1 } }).png().toFile(outPath);
+}
+
 // Build a semi-transparent magenta overlay PNG of the final merged detection mask for UI debugging.
 async function saveMaskOverlayPng(mask, W, H, outPath) {
   const rgba = Buffer.alloc(W * H * 4);
@@ -536,8 +714,22 @@ async function detectWatermark(job, opts = {}) {
     confidence = Math.min(99, Math.max(confidence, matchingCornerHits[0].confidence) + 5);
   }
 
+  // Run full Part 1 mask refinement: Opening -> Closing -> Hole Filling -> Component Filter -> Merge.
+  const refined = refineBinaryMask(fullMask, W, H, finalBox);
+  const rawMaskPath = path.join(job.dir, 'raw_mask.png');
+  const cleanMaskPath = path.join(job.dir, 'clean_mask.png');
+  const finalMaskPath = path.join(job.dir, 'final_mask.png');
   const maskPath = path.join(job.dir, 'detect_mask.png');
-  await saveMaskOverlayPng(fullMask, W, H, maskPath);
+  await Promise.all([
+    saveBinaryMaskPng(refined.rawMask, W, H, rawMaskPath),
+    saveBinaryMaskPng(refined.cleanMask, W, H, cleanMaskPath),
+    saveBinaryMaskPng(refined.finalMask, W, H, finalMaskPath),
+    saveMaskOverlayPng(refined.finalMask, W, H, maskPath),
+  ]);
+  console.log(`Raw Pixels: ${refined.rawPixels}`);
+  console.log(`Noise Removed: ${refined.noiseRemoved}`);
+  console.log(`Final Pixels: ${refined.finalPixels}`);
+  console.log(`Coverage %: ${refined.coveragePct}%`);
 
   return {
     ...finalBox,
@@ -547,7 +739,16 @@ async function detectWatermark(job, opts = {}) {
     sources: [...new Set(sources)],
     cornerKinds: [...new Set(matchingCornerHits.map((c) => c.kind))],
     maskPath,
-    maskPixels,
+    rawMaskPath,
+    cleanMaskPath,
+    finalMaskPath,
+    maskPixels: refined.finalPixels,
+    maskStats: {
+      rawPixels: refined.rawPixels,
+      noiseRemoved: refined.noiseRemoved,
+      finalPixels: refined.finalPixels,
+      coveragePct: refined.coveragePct,
+    },
     maskUrl: opts.jobId ? `/api/jobs/${opts.jobId}/mask?t=${Date.now()}` : null,
   };
 }
@@ -557,5 +758,7 @@ module.exports = {
   detectCornersMultiScale,
   getCornerRois,
   buildHighResCornerMontage,
+  refineBinaryMask,
+  saveBinaryMaskPng,
   saveMaskOverlayPng,
 };

@@ -9,6 +9,10 @@ const lama = require('./lama');
 const unblend = require('./unblend');
 const { detectWatermark } = require('./detect');
 const { buildAccurateWatermarkMask } = require('./verify');
+const touchUp = require('./touchup');
+const tracker = require('./tracker');
+const postProcess = require('./postprocess');
+const temporalStabilizer = require('./temporal_stabilizer');
 
 // Square crop around the watermark, giving the model surrounding context.
 function region(b, W, H, contextScale = 1.6) {
@@ -137,30 +141,116 @@ async function runFrameInpaint(job, engine, opts = {}) {
     let key, patch, cleaned, lastModel = job.model;
     let totalMs = 0, timedEdits = 0, refinedFrames = 0, verifiedClean = 0;
 
+    // Part 2: Static watermark tracking probe on first 20 frames.
+    const probeCount = Math.min(files.length, 20);
+    const probeFrames = [];
+    for (let i = 0; i < probeCount; i++) {
+      probeFrames.push(await sharp(path.join(frames, files[i])).removeAlpha().raw().toBuffer());
+    }
+    const trackInfo = tracker.analyzeStaticMode(probeFrames, r.size, r.size, local, { probeFrames: 20, maxStaticShiftPx: 3 });
+    console.log(`[tracker] STATIC MODE: ${trackInfo.isStatic ? 'ENABLED' : 'DISABLED'} (maxShift=${trackInfo.maxShiftPx}px, conf=${trackInfo.meanConfidence}, tracked=${trackInfo.trackedFrames})`);
+    if (trackInfo.lowConfidenceIndices.length >= 8 && ai.configured()) {
+      console.warn('[tracker] Low tracking confidence across probe frames — keeping Gemini box fallback.');
+    }
+
+    const stats = job.perfStats || (job.perfStats = {
+      frames: files.length,
+      artifactFrames: 0,
+      rawRegions: 0,
+      mergedRegions: 0,
+      staticTracking: trackInfo.isStatic,
+      trackedFrames: trackInfo.trackedFrames,
+      skippedFrames: 0,
+      cacheHits: 0,
+      flowReusedFrames: 0,
+      lamaCalls: 0,
+      totalInferMs: 0,
+      totalStartMs: Date.now(),
+    });
+    stats.frames = files.length;
+    stats.staticTracking = trackInfo.isStatic;
+    stats.trackedFrames = trackInfo.trackedFrames;
+
+    const patchCache = new Map();
+    let prevKeyframe = null;
+    let totalInferMs = 0;
+    let localPostKept = 0;
+    let localPostReverted = 0;
+
     for (const [i, file] of files.entries()) {
       checkCancel(job);
       const src = path.join(frames, file);
       const raw = await sharp(src).removeAlpha().raw().toBuffer();
+      const maskBytes = engine === 'lama' && lamaMaskCache?.mask ? lamaMaskCache.mask : mask;
+      let reuseFlow = false;
+
+      if (engine === 'lama' && key && prevKeyframe && patch) {
+        const diff = change(raw, key, local, r.size);
+        if (diff <= threshold) {
+          stats.skippedFrames++;
+          reuseFlow = true;
+        } else {
+          const flow = tracker.estimateLocalFlow(key, raw, r.size, r.size, local, 6);
+          const checkBox = { x0: local.x, y0: local.y, x1: local.x + local.w, y1: local.y + local.h };
+          const ringOk = tracker.canReuseKeyframePatch(key, raw, r.size, r.size, checkBox, flow.dx, flow.dy, {
+            maxMeanDiff: 7.5,
+            maxP90Diff: 18,
+          });
+          if (flow.confidence >= 0.72 && ringOk.ok) {
+            const warped = tracker.warpPatchByFlow(prevKeyframe.rgb, raw, prevKeyframe.alphaBytes, r.size, r.size, flow.dx, flow.dy);
+            patch = await sharp(warped.rgb, { raw: { width: r.size, height: r.size, channels: 3 } })
+              .joinChannel(prevKeyframe.alphaBytes, { raw: { width: r.size, height: r.size, channels: 1 } })
+              .png()
+              .toBuffer();
+            stats.flowReusedFrames++;
+            reuseFlow = true;
+          }
+        }
+      }
+
       // Unchanged background reuses the last patch, which prevents flicker and lowers cost.
-      if (!key || change(raw, key, local, r.size) > threshold) {
+      if (!reuseFlow && (!key || change(raw, key, local, r.size) > threshold)) {
         if (engine !== 'lama' && job.calls >= limit) {
           throw new Error(`Reached MAX_AI_CALLS (${limit}). Use a shorter clip or raise the limit.`);
         }
         job.calls++;
+        stats.artifactFrames++;
+        stats.rawRegions++;
+        stats.mergedRegions++;
         const t0 = Date.now();
         let rgb, alphaMask = mask;
         const info = { raw: { width: r.size, height: r.size, channels: 3 } };
         if (engine === 'lama') {
-          const out = await lama.inpaintRaw(raw, r.size, local, {
-            mask: lamaMaskCache?.mask,
-            onStatus: (msg) => { job.stage = msg; },
-            verify: true,
-            maxPasses: 2,
-          });
-          rgb = out.rgb;
-          alphaMask = out.alphaBytes;
-          if (out.refined) refinedFrames++;
-          if (out.finalScore < 8 || out.refined || out.passes === 1) verifiedClean++;
+          const cKey = buildRegionCacheKey(raw, maskBytes, r.size, { x0: local.x, y0: local.y, x1: local.x + local.w, y1: local.y + local.h });
+          const cached = patchCache.get(cKey);
+          if (cached) {
+            rgb = cached.rgb;
+            alphaMask = cached.alphaBytes;
+            stats.cacheHits++;
+          } else {
+            const out = await lama.inpaintRaw(raw, r.size, local, {
+              mask: lamaMaskCache?.mask,
+              onStatus: (msg) => { job.stage = msg; },
+              verify: true,
+              maxPasses: 2,
+            });
+            stats.lamaCalls += out.passes;
+            const inferMs = Date.now() - t0;
+            totalInferMs += inferMs;
+            stats.totalInferMs += inferMs;
+            // 3-zone seam-ring-only post-processing (Zone 1 LaMa core untouched, Zone 2 2-4px ring blended, Zone 3 untouched).
+            const pp = postProcess.localPostProcess(raw, out.rgb, lamaMaskCache?.mask || maskBytes, r.size, r.size, {
+              frameIndex: i,
+            });
+            rgb = pp.rgb;
+            if (pp.reverted) localPostReverted++;
+            else localPostKept++;
+            alphaMask = out.alphaBytes;
+            if (out.refined) refinedFrames++;
+            if (out.finalScore < 8 || out.refined || out.passes === 1) verifiedClean++;
+            patchCache.set(cKey, { rgb, alphaBytes: alphaMask });
+          }
+          prevKeyframe = { rgb, alphaBytes: alphaMask };
           lastModel = `lama-${lamaPrecision}-onnx`;
           job.model = lastModel;
           cleaned = null;
@@ -182,6 +272,8 @@ async function runFrameInpaint(job, engine, opts = {}) {
         timedEdits++;
         patch = await sharp(rgb, info).joinChannel(alphaMask, { raw: { width: r.size, height: r.size, channels: 1 } }).png().toBuffer();
         key = raw;
+      } else if (!reuseFlow) {
+        stats.skippedFrames++;
       }
       await fs.writeFile(path.join(patches, file), patch);
       const avgSec = timedEdits ? totalMs / timedEdits / 1000 : 0;
@@ -197,12 +289,103 @@ async function runFrameInpaint(job, engine, opts = {}) {
     }
 
     if (engine === 'lama') {
+      // Part 5 (Temporal Stabilizer): eliminate frame-to-frame shimmer/flicker after Local Post Processing.
+      if (process.env.TEMPORAL_STABILIZER !== 'false' && lamaMaskCache?.mask && files.length >= 2) {
+        job.stage = 'Stabilizing temporal consistency...';
+        const tsStats = await temporalStabilizer.stabilizeSequence({
+          indices: files.map((_, i) => i),
+          loadOrigRgb: async (i) => sharp(path.join(frames, files[i])).removeAlpha().raw().toBuffer(),
+          loadRepairedRgb: async (i) => {
+            const orig = await sharp(path.join(frames, files[i])).removeAlpha().raw().toBuffer();
+            const rgba = await sharp(path.join(patches, files[i])).ensureAlpha().raw().toBuffer();
+            const out = Buffer.from(orig);
+            const hw = r.size * r.size;
+            for (let p = 0; p < hw; p++) {
+              const a = rgba[p * 4 + 3] / 255;
+              if (a <= 0) continue;
+              const inv = 1 - a;
+              const j = p * 3;
+              const k = p * 4;
+              out[j] = Math.round(orig[j] * inv + rgba[k] * a);
+              out[j + 1] = Math.round(orig[j + 1] * inv + rgba[k + 1] * a);
+              out[j + 2] = Math.round(orig[j + 2] * inv + rgba[k + 2] * a);
+            }
+            return out;
+          },
+          saveStabilizedRgb: async (i, rgbBuf) => {
+            const prevRgba = await sharp(path.join(patches, files[i])).ensureAlpha().raw().toBuffer();
+            const hw = r.size * r.size;
+            const outAlpha = Buffer.allocUnsafe(hw);
+            for (let p = 0; p < hw; p++) outAlpha[p] = prevRgba[p * 4 + 3];
+            await sharp(rgbBuf, { raw: { width: r.size, height: r.size, channels: 3 } })
+              .joinChannel(outAlpha, { raw: { width: r.size, height: r.size, channels: 1 } })
+              .png()
+              .toFile(path.join(patches, files[i]));
+          },
+          mask: lamaMaskCache.mask,
+          w: r.size,
+          h: r.size,
+        });
+        job.temporalStats = tsStats;
+      }
+
+      if (touchUp.enabled() && lamaMaskCache?.mask) {
+        job.stage = 'Gemini Final Touch-Up...';
+        const touchSummary = await touchUp.runTouchUpSequence({
+          job,
+          files,
+          loadOrigRgb: async (idx) => sharp(path.join(frames, files[idx])).removeAlpha().raw().toBuffer(),
+          loadLamaRgb: async (idx) => {
+            const orig = await sharp(path.join(frames, files[idx])).removeAlpha().raw().toBuffer();
+            const rgba = await sharp(path.join(patches, files[idx])).ensureAlpha().raw().toBuffer();
+            const out = Buffer.from(orig);
+            const hw = r.size * r.size;
+            for (let p = 0; p < hw; p++) {
+              const a = rgba[p * 4 + 3] / 255;
+              if (a <= 0) continue;
+              const inv = 1 - a;
+              const i = p * 3;
+              const j = p * 4;
+              out[i] = Math.round(orig[i] * inv + rgba[j] * a);
+              out[i + 1] = Math.round(orig[i + 1] * inv + rgba[j + 1] * a);
+              out[i + 2] = Math.round(orig[i + 2] * inv + rgba[j + 2] * a);
+            }
+            return out;
+          },
+          saveCleanedRgb: async (idx, rgbBuf) => {
+            const orig = await sharp(path.join(frames, files[idx])).removeAlpha().raw().toBuffer();
+            const prevRgba = await sharp(path.join(patches, files[idx])).ensureAlpha().raw().toBuffer();
+            const hw = r.size * r.size;
+            const outAlpha = Buffer.allocUnsafe(hw);
+            for (let p = 0; p < hw; p++) {
+              const i = p * 3;
+              const changed = orig[i] !== rgbBuf[i] || orig[i + 1] !== rgbBuf[i + 1] || orig[i + 2] !== rgbBuf[i + 2];
+              outAlpha[p] = changed ? Math.max(prevRgba[p * 4 + 3], 255) : prevRgba[p * 4 + 3];
+            }
+            await sharp(rgbBuf, { raw: { width: r.size, height: r.size, channels: 3 } })
+              .joinChannel(outAlpha, { raw: { width: r.size, height: r.size, channels: 1 } })
+              .png()
+              .toFile(path.join(patches, files[idx]));
+          },
+          binaryMask: lamaMaskCache.mask,
+          frameW: r.size,
+          frameH: r.size,
+          skipModels,
+        });
+        job.touchUp = touchSummary;
+        if (touchSummary.attempted > 0) {
+          const tuNote = `Gemini Touch-Up: ${touchSummary.accepted} accepted, ${touchSummary.rejected} kept LaMa`;
+          job.note = job.note ? `${job.note} · ${tuNote}` : tuNote;
+        }
+      }
+
       job.verification = {
         totalFrames: files.length,
         uniqueEdits: job.calls,
         verifiedClean,
         refinedFrames,
         maskSource: lamaMaskCache?.source || 'box',
+        touchUp: job.touchUp || null,
       };
       const detail = `Verified ${files.length}/${files.length} frames (${job.calls} LaMa edits, ${lamaMaskCache?.source || 'box'} mask${refinedFrames ? `, ${refinedFrames} refined in pass 2` : ''})`;
       job.note = job.note ? `${job.note} · ${detail}` : detail;
@@ -293,22 +476,29 @@ function boxesOverlapOrClose(a, b, gap = 16) {
   );
 }
 
-// Compute mean RGB difference between two crops on the surrounding context outside `box`.
-function contextRingDiff(rgbA, rgbB, w, h, box, ring = 14) {
+// Compute mean and p90 RGB difference between two crops on the surrounding context outside `box`.
+function contextRingStats(rgbA, rgbB, w, h, box, ring = 14) {
   const x0 = Math.max(0, box.x0 - ring);
   const y0 = Math.max(0, box.y0 - ring);
   const x1 = Math.min(w, box.x1 + ring);
   const y1 = Math.min(h, box.y1 + ring);
-  let sum = 0, n = 0;
+  const diffs = [];
+  let sum = 0;
   for (let y = y0; y < y1; y += 2) {
     for (let x = x0; x < x1; x += 2) {
       if (x >= box.x0 && x < box.x1 && y >= box.y0 && y < box.y1) continue;
       const i = (y * w + x) * 3;
-      sum += Math.abs(rgbA[i] - rgbB[i]) + Math.abs(rgbA[i + 1] - rgbB[i + 1]) + Math.abs(rgbA[i + 2] - rgbB[i + 2]);
-      n += 3;
+      const d = (Math.abs(rgbA[i] - rgbB[i]) + Math.abs(rgbA[i + 1] - rgbB[i + 1]) + Math.abs(rgbA[i + 2] - rgbB[i + 2])) / 3;
+      sum += d;
+      diffs.push(d);
     }
   }
-  return n ? sum / n : 0;
+  if (!diffs.length) return { mean: 0, p90: 0 };
+  diffs.sort((a, b) => a - b);
+  return {
+    mean: sum / diffs.length,
+    p90: diffs[Math.floor(diffs.length * 0.9)],
+  };
 }
 
 // Build a deterministic content hash for a region (quantized lightly outside mask to catch identical regions).
@@ -342,7 +532,7 @@ function filterMaskByBoxes(mask, w, h, boxes) {
   return out;
 }
 
-async function polishUnblendArtifacts(job, { artifactIndices, artifactMasks, files, r, patches, input, dir, meta }) {
+async function polishUnblendArtifacts(job, { artifactIndices, artifactMasks, files, r, patches, input, dir, meta, frames }) {
   const ctxDir = path.join(dir, 'lama_ctx');
   const tStart = Date.now();
   try {
@@ -350,18 +540,42 @@ async function polishUnblendArtifacts(job, { artifactIndices, artifactMasks, fil
     const localBox = { x: job.box.x - ctxRegion.x, y: job.box.y - ctxRegion.y, w: job.box.w, h: job.box.h };
     const ox = r.x - ctxRegion.x;
     const oy = r.y - ctxRegion.y;
-    const maxGroupFrames = Math.max(1, Number(process.env.LAMA_MERGE_MAX_FRAMES || 8));
-    const mergeDiffThresh = Number(process.env.LAMA_MERGE_DIFF_THRESHOLD ?? 10);
+    const maxGroupFrames = Math.max(1, Number(process.env.LAMA_MERGE_MAX_FRAMES || 16));
+    const mergeDiffThresh = Number(process.env.LAMA_MERGE_DIFF_THRESHOLD ?? 4.5);
+    const mergeP90Thresh = Number(process.env.LAMA_MERGE_P90_THRESHOLD ?? 14);
     const refineThreshold = Number(process.env.LAMA_REFINE_THRESHOLD ?? 10);
+    const flowReuseMean = Number(process.env.LAMA_FLOW_MAX_MEAN ?? 8.5);
+    const flowReuseP90 = Number(process.env.LAMA_FLOW_MAX_P90 ?? 22);
+
+    // Part 2: Static watermark tracking check on first 20 frames.
+    const probeCount = Math.min(files.length, 20);
+    const probeBufs = [];
+    if (frames) {
+      for (let i = 0; i < probeCount; i++) {
+        probeBufs.push(await sharp(path.join(frames, files[i])).removeAlpha().raw().toBuffer());
+      }
+    }
+    const trackInfo = probeBufs.length >= 2
+      ? tracker.analyzeStaticMode(probeBufs, r.w, r.h, {
+        x: Math.max(0, job.box.x - r.x),
+        y: Math.max(0, job.box.y - r.y),
+        w: Math.min(r.w, job.box.w),
+        h: Math.min(r.h, job.box.h),
+      }, { probeFrames: 20, maxStaticShiftPx: 3 })
+      : { isStatic: true, maxShiftPx: 0, meanConfidence: 1, trackedFrames: probeBufs.length, lowConfidenceIndices: [] };
+    console.log(`[tracker] STATIC MODE: ${trackInfo.isStatic ? 'ENABLED' : 'DISABLED'} (maxShift=${trackInfo.maxShiftPx}px, conf=${trackInfo.meanConfidence}, tracked=${trackInfo.trackedFrames})`);
 
     // Step 1: Spatially merge overlapping/nearby artifacts within each frame and skip tiny (<8x8) regions.
+    // If multiple regions fit inside a single 512x512 crop, merge them so LaMa runs only one inference.
     const candidates = [];
     let skippedTiny = 0;
+    let rawRegions = 0;
     for (let k = 0; k < artifactIndices.length; k++) {
       const frameIdx = artifactIndices[k];
       const file = files[frameIdx];
-      const { boxes, skippedTiny: tiny } = extractMergedRegions(artifactMasks[k], r.w, r.h);
+      const { boxes, skippedTiny: tiny } = extractMergedRegions(artifactMasks[k], r.w, r.h, { minSize: MIN_REGION_SIZE, mergeGap: 24 });
       skippedTiny += tiny;
+      rawRegions += boxes.length + tiny;
       if (!boxes.length) continue;
       const unionBox = boxes.reduce((acc, b) => ({
         x0: Math.min(acc.x0, b.x0),
@@ -374,26 +588,51 @@ async function polishUnblendArtifacts(job, { artifactIndices, artifactMasks, fil
       candidates.push({ frameIdx, file, boxes, unionBox, mask: cleanMask, patchBuf });
     }
 
+    const stats = job.perfStats || (job.perfStats = {
+      frames: files.length,
+      artifactFrames: artifactIndices.length,
+      rawRegions,
+      mergedRegions: 0,
+      staticTracking: trackInfo.isStatic,
+      trackedFrames: trackInfo.trackedFrames,
+      skippedFrames: files.length - artifactIndices.length,
+      cacheHits: 0,
+      flowReusedFrames: 0,
+      lamaCalls: 0,
+      totalInferMs: 0,
+      totalStartMs: Date.now(),
+    });
+    stats.frames = files.length;
+    stats.artifactFrames = artifactIndices.length;
+    stats.rawRegions = rawRegions;
+    stats.staticTracking = trackInfo.isStatic;
+    stats.trackedFrames = trackInfo.trackedFrames;
+    stats.skippedFrames = Math.max(0, files.length - candidates.length);
+
     if (!candidates.length) {
       console.log(`[pipeline] Skipped ${skippedTiny} tiny (<${MIN_REGION_SIZE}x${MIN_REGION_SIZE}) artifact region(s) — no LaMa cleanup needed.`);
-      return { polished: 0, refined: 0, regions: 0, skippedTiny, cacheHits: 0 };
+      return { polished: 0, refined: 0, regions: 0, skippedTiny, cacheHits: 0, flowReusedFrames: 0 };
     }
 
     // Step 2: Merge overlapping regions across contiguous frames with similar surrounding context.
     const groups = [];
     for (const cand of candidates) {
       const prev = groups[groups.length - 1];
-      const canMerge =
-        prev &&
-        prev.members.length < maxGroupFrames &&
-        cand.frameIdx - prev.members[prev.members.length - 1].frameIdx <= 2 &&
-        boxesOverlapOrClose(prev.unionBox, cand.unionBox, 16) &&
-        contextRingDiff(prev.anchorPatch, cand.patchBuf, r.w, r.h, {
+      const ringStats = prev
+        ? contextRingStats(prev.anchorPatch, cand.patchBuf, r.w, r.h, {
           x0: Math.min(prev.unionBox.x0, cand.unionBox.x0),
           y0: Math.min(prev.unionBox.y0, cand.unionBox.y0),
           x1: Math.max(prev.unionBox.x1, cand.unionBox.x1),
           y1: Math.max(prev.unionBox.y1, cand.unionBox.y1),
-        }) <= mergeDiffThresh;
+        })
+        : null;
+      const canMerge =
+        prev &&
+        prev.members.length < maxGroupFrames &&
+        cand.frameIdx - prev.members[prev.members.length - 1].frameIdx <= 3 &&
+        boxesOverlapOrClose(prev.unionBox, cand.unionBox, 24) &&
+        ringStats.mean <= mergeDiffThresh &&
+        ringStats.p90 <= mergeP90Thresh;
 
       if (canMerge) {
         prev.members.push(cand);
@@ -415,6 +654,7 @@ async function polishUnblendArtifacts(job, { artifactIndices, artifactMasks, fil
         });
       }
     }
+    stats.mergedRegions = groups.length;
 
     await fs.rm(ctxDir, { recursive: true, force: true });
     await fs.mkdir(ctxDir);
@@ -422,91 +662,68 @@ async function polishUnblendArtifacts(job, { artifactIndices, artifactMasks, fil
     await lama.warmup((msg) => { job.stage = msg; });
     const info = lama.providerInfo();
     const precision = info?.precision || 'fp32';
-    const concurrency = Math.max(1, Math.min(groups.length, lama.recommendedConcurrency()));
 
     console.log(
-      `[pipeline] Merged ${artifactIndices.length} artifact frames into ${groups.length} cleanup region${groups.length === 1 ? '' : 's'} ` +
-      `(skipped ${skippedTiny} <${MIN_REGION_SIZE}x${MIN_REGION_SIZE}, concurrency=${concurrency})`,
+      `[pipeline] Merged ${artifactIndices.length} artifact frames (${rawRegions} raw regions) into ${groups.length} cleanup group${groups.length === 1 ? '' : 's'} ` +
+      `(skipped ${skippedTiny} <${MIN_REGION_SIZE}x${MIN_REGION_SIZE})`,
     );
 
     const regionCache = new Map();
+    const keyframeBank = [];
     let completedRegions = 0;
     let polishedFrames = 0;
     let refined = 0;
     let cacheHits = 0;
-    let nextIdx = 0;
+    let flowReusedFrames = 0;
+    let lamaCalls = 0;
+    let totalInferMs = 0;
 
-    async function processGroup(group) {
-      checkCancel(job);
-      const rep = group.members[group.members.length >> 1];
-      const ctxRgb = Buffer.from(await sharp(path.join(ctxDir, rep.file)).removeAlpha().raw().toBuffer());
-
-      // Overlay Smart Unblend's already-cleaned patch onto the full-context crop before LaMa runs.
-      const ctxMask = new Uint8Array(ctxRegion.size * ctxRegion.size);
-      for (let py = 0; py < r.h; py++) {
-        const cy = oy + py;
-        if (cy < 0 || cy >= ctxRegion.size) continue;
-        for (let px = 0; px < r.w; px++) {
-          const cx = ox + px;
-          if (cx < 0 || cx >= ctxRegion.size) continue;
-          const srcIdx = (py * r.w + px) * 3;
-          const dstIdx = (cy * ctxRegion.size + cx) * 3;
-          ctxRgb[dstIdx] = rep.patchBuf[srcIdx];
-          ctxRgb[dstIdx + 1] = rep.patchBuf[srcIdx + 1];
-          ctxRgb[dstIdx + 2] = rep.patchBuf[srcIdx + 2];
-          if (group.unionMask[py * r.w + px]) ctxMask[cy * ctxRegion.size + cx] = 255;
-        }
-      }
-
-      const ctxBbox = {
-        x0: Math.max(0, ox + group.unionBox.x0),
-        y0: Math.max(0, oy + group.unionBox.y0),
-        x1: Math.min(ctxRegion.size, ox + group.unionBox.x1),
-        y1: Math.min(ctxRegion.size, oy + group.unionBox.y1),
-      };
-      const cacheKey = buildRegionCacheKey(ctxRgb, ctxMask, ctxRegion.size, ctxBbox);
-      let out = regionCache.get(cacheKey);
-      if (out) {
-        cacheHits++;
-      } else {
-        out = await lama.inpaintRaw(ctxRgb, ctxRegion.size, localBox, {
-          mask: ctxMask,
-          expandPx: 5,
-          featherPx: 4,
-          verify: true,
-          skipGhostCheck: true,
-          refineThreshold,
-          maxPasses: 2,
-        });
-        regionCache.set(cacheKey, out);
-        if (out.refined) refined++;
-        job.calls = (job.calls || 0) + out.passes;
-      }
-
-      // Composite only the masked/feathered cleaned pixels back onto every frame in this group.
+    // Helper: composite a cleaned crop buffer onto a group's members with optional optical flow shift.
+    async function applyGroupPatch(group, repairedRgb, alphaBytes, dx = 0, dy = 0) {
       await Promise.all(group.members.map(async (member) => {
         checkCancel(job);
-        const finalPatch = Buffer.from(member.patchBuf);
-        for (let py = 0; py < r.h; py++) {
-          const cy = oy + py;
-          if (cy < 0 || cy >= ctxRegion.size) continue;
-          for (let px = 0; px < r.w; px++) {
-            const cx = ox + px;
-            if (cx < 0 || cx >= ctxRegion.size) continue;
-            const alphaByte = out.alphaBytes[cy * ctxRegion.size + cx];
-            if (alphaByte === 0) continue;
-            const dstIdx = (py * r.w + px) * 3;
-            const srcIdx = (cy * ctxRegion.size + cx) * 3;
-            if (alphaByte === 255) {
-              finalPatch[dstIdx] = out.rgb[srcIdx];
-              finalPatch[dstIdx + 1] = out.rgb[srcIdx + 1];
-              finalPatch[dstIdx + 2] = out.rgb[srcIdx + 2];
-            } else {
-              const a = alphaByte / 255;
-              const inv = 1 - a;
-              finalPatch[dstIdx] = Math.round(finalPatch[dstIdx] * inv + out.rgb[srcIdx] * a);
-              finalPatch[dstIdx + 1] = Math.round(finalPatch[dstIdx + 1] * inv + out.rgb[srcIdx + 1] * a);
-              finalPatch[dstIdx + 2] = Math.round(finalPatch[dstIdx + 2] * inv + out.rgb[srcIdx + 2] * a);
+        let finalPatch = Buffer.from(member.patchBuf);
+        if (Math.abs(dx) > 0.25 || Math.abs(dy) > 0.25) {
+          // Extract sub-patch matching member coords and warp smoothly by flow displacement.
+          const anchorSub = Buffer.allocUnsafe(r.w * r.h * 3);
+          const subAlpha = Buffer.alloc(r.w * r.h);
+          for (let py = 0; py < r.h; py++) {
+            const cy = oy + py;
+            if (cy < 0 || cy >= ctxRegion.size) continue;
+            for (let px = 0; px < r.w; px++) {
+              const cx = ox + px;
+              if (cx < 0 || cx >= ctxRegion.size) continue;
+              const si = (cy * ctxRegion.size + cx) * 3;
+              const di = (py * r.w + px) * 3;
+              anchorSub[di] = repairedRgb[si];
+              anchorSub[di + 1] = repairedRgb[si + 1];
+              anchorSub[di + 2] = repairedRgb[si + 2];
+              subAlpha[py * r.w + px] = alphaBytes[cy * ctxRegion.size + cx];
+            }
+          }
+          finalPatch = tracker.warpPatchByFlow(anchorSub, member.patchBuf, subAlpha, r.w, r.h, dx, dy).rgb;
+        } else {
+          for (let py = 0; py < r.h; py++) {
+            const cy = oy + py;
+            if (cy < 0 || cy >= ctxRegion.size) continue;
+            for (let px = 0; px < r.w; px++) {
+              const cx = ox + px;
+              if (cx < 0 || cx >= ctxRegion.size) continue;
+              const alphaByte = alphaBytes[cy * ctxRegion.size + cx];
+              if (alphaByte === 0) continue;
+              const dstIdx = (py * r.w + px) * 3;
+              const srcIdx = (cy * ctxRegion.size + cx) * 3;
+              if (alphaByte === 255) {
+                finalPatch[dstIdx] = repairedRgb[srcIdx];
+                finalPatch[dstIdx + 1] = repairedRgb[srcIdx + 1];
+                finalPatch[dstIdx + 2] = repairedRgb[srcIdx + 2];
+              } else {
+                const a = alphaByte / 255;
+                const inv = 1 - a;
+                finalPatch[dstIdx] = Math.round(finalPatch[dstIdx] * inv + repairedRgb[srcIdx] * a);
+                finalPatch[dstIdx + 1] = Math.round(finalPatch[dstIdx + 1] * inv + repairedRgb[srcIdx + 1] * a);
+                finalPatch[dstIdx + 2] = Math.round(finalPatch[dstIdx + 2] * inv + repairedRgb[srcIdx + 2] * a);
+              }
             }
           }
         }
@@ -514,77 +731,263 @@ async function polishUnblendArtifacts(job, { artifactIndices, artifactMasks, fil
           .png()
           .toFile(path.join(patches, member.file));
       }));
+    }
+
+    // Sequential keyframe processing maximizes optical flow + cache reuse (<10 LaMa calls for ~96 frames).
+    for (const group of groups) {
+      checkCancel(job);
+      const rep = group.members[group.members.length >> 1];
+
+      // Try Optical Flow reuse against existing repaired keyframes BEFORE running LaMa.
+      let reusedKf = null;
+      let flowDx = 0;
+      let flowDy = 0;
+      for (let k = keyframeBank.length - 1; k >= Math.max(0, keyframeBank.length - 6); k--) {
+        const kf = keyframeBank[k];
+        const flow = tracker.estimateLocalFlow(kf.anchorPatch, rep.patchBuf, r.w, r.h, {
+          x: group.unionBox.x0,
+          y: group.unionBox.y0,
+          w: group.unionBox.x1 - group.unionBox.x0,
+          h: group.unionBox.y1 - group.unionBox.y0,
+        }, 6);
+        if (Math.hypot(flow.dx, flow.dy) <= 6 && flow.confidence >= 0.65) {
+          const check = tracker.canReuseKeyframePatch(kf.anchorPatch, rep.patchBuf, r.w, r.h, group.unionBox, flow.dx, flow.dy, {
+            maxMeanDiff: flowReuseMean,
+            maxP90Diff: flowReuseP90,
+          });
+          if (check.ok) {
+            reusedKf = kf;
+            flowDx = flow.dx;
+            flowDy = flow.dy;
+            break;
+          }
+        }
+      }
+
+      if (reusedKf) {
+        await applyGroupPatch(group, reusedKf.out.rgb, reusedKf.out.alphaBytes, flowDx, flowDy);
+        flowReusedFrames += group.members.length;
+      } else {
+        const ctxRgb = Buffer.from(await sharp(path.join(ctxDir, rep.file)).removeAlpha().raw().toBuffer());
+        const ctxMask = new Uint8Array(ctxRegion.size * ctxRegion.size);
+        for (let py = 0; py < r.h; py++) {
+          const cy = oy + py;
+          if (cy < 0 || cy >= ctxRegion.size) continue;
+          for (let px = 0; px < r.w; px++) {
+            const cx = ox + px;
+            if (cx < 0 || cx >= ctxRegion.size) continue;
+            const srcIdx = (py * r.w + px) * 3;
+            const dstIdx = (cy * ctxRegion.size + cx) * 3;
+            ctxRgb[dstIdx] = rep.patchBuf[srcIdx];
+            ctxRgb[dstIdx + 1] = rep.patchBuf[srcIdx + 1];
+            ctxRgb[dstIdx + 2] = rep.patchBuf[srcIdx + 2];
+            if (group.unionMask[py * r.w + px]) ctxMask[cy * ctxRegion.size + cx] = 255;
+          }
+        }
+
+        const ctxBbox = {
+          x0: Math.max(0, ox + group.unionBox.x0),
+          y0: Math.max(0, oy + group.unionBox.y0),
+          x1: Math.min(ctxRegion.size, ox + group.unionBox.x1),
+          y1: Math.min(ctxRegion.size, oy + group.unionBox.y1),
+        };
+        const cacheKey = buildRegionCacheKey(ctxRgb, ctxMask, ctxRegion.size, ctxBbox);
+        let out = regionCache.get(cacheKey);
+        if (out) {
+          cacheHits++;
+        } else {
+          const tInfer = Date.now();
+          out = await lama.inpaintRaw(ctxRgb, ctxRegion.size, localBox, {
+            mask: ctxMask,
+            expandPx: 3,
+            featherPx: 3,
+            verify: true,
+            skipGhostCheck: true,
+            refineThreshold,
+            maxPasses: 2,
+          });
+          totalInferMs += Date.now() - tInfer;
+          lamaCalls += out.passes;
+          regionCache.set(cacheKey, out);
+          if (out.refined) refined++;
+          job.calls = (job.calls || 0) + out.passes;
+        }
+        keyframeBank.push({ anchorPatch: rep.patchBuf, out });
+        await applyGroupPatch(group, out.rgb, out.alphaBytes, 0, 0);
+      }
 
       polishedFrames += group.members.length;
       completedRegions++;
       Object.assign(job, {
-        stage: `Cleaning region ${completedRegions}/${groups.length}`,
+        stage: `Cleaning region ${completedRegions}/${groups.length} (${lamaCalls} LaMa calls, ${flowReusedFrames} flow-reused)`,
         progress: 65 + Math.round((completedRegions / groups.length) * 14),
       });
     }
 
-    const workers = Array.from({ length: concurrency }, async () => {
-      while (true) {
-        const idx = nextIdx++;
-        if (idx >= groups.length) break;
-        await processGroup(groups[idx]);
-      }
-    });
-    await Promise.all(workers);
+    stats.cacheHits = cacheHits;
+    stats.flowReusedFrames = flowReusedFrames;
+    stats.lamaCalls = lamaCalls;
+    stats.totalInferMs = totalInferMs;
 
     const sec = ((Date.now() - tStart) / 1000).toFixed(1);
     console.log(
-      `[pipeline] LaMa cleanup done in ${sec}s (${groups.length} regions covering ${polishedFrames} frames, ` +
-      `${cacheHits} cache hit${cacheHits === 1 ? '' : 's'}, ${refined} refined in pass 2)`,
+      `[pipeline] LaMa cleanup done in ${sec}s (${groups.length} groups, ${lamaCalls} LaMa call${lamaCalls === 1 ? '' : 's'}, ` +
+      `${flowReusedFrames} flow-reused, ${cacheHits} cache hit${cacheHits === 1 ? '' : 's'}, ${refined} refined in pass 2)`,
     );
-    return { polished: polishedFrames, refined, precision, regions: groups.length, skippedTiny, cacheHits, elapsedSec: Number(sec) };
+    return { polished: polishedFrames, refined, precision, regions: groups.length, skippedTiny, cacheHits, flowReusedFrames, lamaCalls, elapsedSec: Number(sec) };
   } catch (err) {
     if (err?.cancelled) throw err;
     console.warn(`[pipeline] Post-unblend LaMa cleanup skipped: ${err.message}`);
-    return { polished: 0, refined: 0, regions: 0, skippedTiny: 0, cacheHits: 0 };
+    return { polished: 0, refined: 0, regions: 0, skippedTiny: 0, cacheHits: 0, flowReusedFrames: 0, lamaCalls: 0 };
   } finally {
     await fs.rm(ctxDir, { recursive: true, force: true });
   }
 }
 
+function printPerformanceReport(job, totalStartMs) {
+  const s = job.perfStats || {};
+  const totalSec = ((Date.now() - totalStartMs) / 1000).toFixed(1);
+  const avgInf = s.lamaCalls > 0 ? `${Math.round(s.totalInferMs / s.lamaCalls)}ms` : '0ms';
+  console.log(`Frames: ${s.frames ?? 0}`);
+  console.log(`Artifact Frames: ${s.artifactFrames ?? 0}`);
+  console.log(`Raw Regions: ${s.rawRegions ?? 0}`);
+  console.log(`Merged Regions: ${s.mergedRegions ?? 0}`);
+  console.log(`Static Tracking: ${s.staticTracking ? 'ENABLED' : 'DISABLED'}`);
+  console.log(`Tracked Frames: ${s.trackedFrames ?? 0}`);
+  console.log(`Skipped Frames: ${s.skippedFrames ?? 0}`);
+  console.log(`Cache Hits: ${s.cacheHits ?? 0}`);
+  console.log(`Optical Flow Reused Frames: ${s.flowReusedFrames ?? 0}`);
+  console.log(`LaMa Calls: ${s.lamaCalls ?? 0}`);
+  console.log(`Average Inference: ${avgInf}`);
+  console.log(`Total Time: ${totalSec}s`);
+}
+
 module.exports = async function process_(job) {
+  const totalStartMs = Date.now();
+  job.perfStats = {
+    frames: 0,
+    artifactFrames: 0,
+    rawRegions: 0,
+    mergedRegions: 0,
+    staticTracking: false,
+    trackedFrames: 0,
+    skippedFrames: 0,
+    cacheHits: 0,
+    flowReusedFrames: 0,
+    lamaCalls: 0,
+    totalInferMs: 0,
+    totalStartMs,
+  };
   const mode = job.mode || 'auto';
   const allowLama = process.env.ALLOW_LAMA_FALLBACK !== 'false' && lama.available();
   const allowDelogo = process.env.ALLOW_DELOGO_FALLBACK !== 'false';
 
-  // Stage 1: Ensure detected watermark box (reuses cached Gemini detection & working model).
+  // Stage 1: Gemini Detection (cached model: gemini-3.1-flash-lite) -> Corner -> Multi-scale -> Temporal -> Mask Refinement.
   await ensureDetection(job);
 
-  if (mode === 'delogo') return runDelogo(job);
-  if (mode === 'unblend') return unblend.run(job);
-  if (mode === 'lama') return runFrameInpaint(job, 'lama');
+  if (mode === 'delogo') { await runDelogo(job); printPerformanceReport(job, totalStartMs); return; }
+  if (mode === 'unblend') { await unblend.run(job); printPerformanceReport(job, totalStartMs); return; }
+  if (mode === 'lama') { await runFrameInpaint(job, 'lama'); printPerformanceReport(job, totalStartMs); return; }
   if (mode === 'runware') {
     if (!runware.available()) {
       throw new Error(`Runware unavailable: ${runware.disabledReason() || 'disabled'}`);
     }
-    return runFrameInpaint(job, 'runware');
+    await runFrameInpaint(job, 'runware');
+    printPerformanceReport(job, totalStartMs);
+    return;
   }
-  if (mode === 'ai') return runFrameInpaint(job, 'gemini');
+  if (mode === 'ai') { await runFrameInpaint(job, 'gemini'); printPerformanceReport(job, totalStartMs); return; }
 
-  // Redesigned Auto pipeline order (quality first, no wasted network waits):
-  // 1. Gemini Detection (cached model + cached accurate mask)
-  // 2. Smart Unblend (translucent watermarks only)
-  // 3. Quality Verification (ghosting, blur, texture loss, white patches, remaining watermark)
-  // 4. Local LaMa ONNX (only damaged regions, highest quality, auto-feathered)
-  // 5. Final Verification (every frame, max 2 LaMa passes total)
+  // Production pipeline order (completely local restoration after detection):
+  // Gemini Detection -> Corner/Multi-scale/Temporal -> Mask Refinement -> Static Tracking ->
+  // Smart Unblend -> Quality Verify -> Local LaMa -> Local Post Processing -> Final Verify ->
+  // Optional Gemini Final Touch-Up (only if explicitly enabled & quota exists) -> Export.
   try {
-    // If watermark confidence > 80% (or user-confirmed box), always run one Smart Unblend trial first.
     const confidence = job.detection?.confidence ?? 100;
+    const sharedSkipModels = new Set();
     const res = await unblend.run(job, {
       requireAuto: true,
       forceTrial: confidence > 80,
       postInpaint: allowLama ? (ctx) => polishUnblendArtifacts(job, ctx) : undefined,
+      postProcess: async ({ artifactIndices, files, r, est, frames, patches }) => {
+        let kept = 0, reverted = 0, coreModifiedTotal = 0;
+        for (let k = 0; k < artifactIndices.length; k++) {
+          checkCancel(job);
+          const idx = artifactIndices[k];
+          const file = files[idx];
+          const origRgb = await sharp(path.join(frames, file)).removeAlpha().raw().toBuffer();
+          const cleanedRgb = await sharp(path.join(patches, file)).removeAlpha().raw().toBuffer();
+          const pp = postProcess.localPostProcess(origRgb, cleanedRgb, est.maskBin, r.w, r.h, {
+            frameIndex: idx,
+            skipGhostCheck: true,
+          });
+          coreModifiedTotal += pp.zoneStats?.coreModifiedPixels || 0;
+          if (!pp.reverted) {
+            await sharp(pp.rgb, { raw: { width: r.w, height: r.h, channels: 3 } })
+              .png()
+              .toFile(path.join(patches, file));
+            kept++;
+          } else {
+            reverted++;
+          }
+        }
+        console.log(`[postprocess] Seam-ring-only blend done (${kept} accepted, ${reverted} reverted, coreModified=${coreModifiedTotal})`);
+        // Temporal Stabilizer right after Local Post Processing (ZERO changes to detect/unblend/LaMa).
+        if (process.env.TEMPORAL_STABILIZER !== 'false' && artifactIndices.length >= 2) {
+          const tsStats = await temporalStabilizer.stabilizeSequence({
+            indices: artifactIndices,
+            loadOrigRgb: async (k) => sharp(path.join(frames, files[artifactIndices[k]])).removeAlpha().raw().toBuffer(),
+            loadRepairedRgb: async (k) => sharp(path.join(patches, files[artifactIndices[k]])).removeAlpha().raw().toBuffer(),
+            saveStabilizedRgb: async (k, rgbBuf) => {
+              await sharp(rgbBuf, { raw: { width: r.w, height: r.h, channels: 3 } })
+                .png()
+                .toFile(path.join(patches, files[artifactIndices[k]]));
+            },
+            mask: est.maskBin,
+            w: r.w,
+            h: r.h,
+          });
+          job.temporalStats = tsStats;
+        }
+        return { processed: artifactIndices.length, kept, reverted, fabricFrames, patchMatchFrames };
+      },
+      postTouchUp: touchUp.enabled()
+        ? async ({ artifactIndices, files, r, est, frames, patches }) => {
+          const loadPatch = async (fileIdx) => (
+            fileIdx >= 0 && fileIdx < files.length
+              ? sharp(path.join(patches, files[fileIdx])).removeAlpha().raw().toBuffer()
+              : null
+          );
+          const summary = await touchUp.runTouchUpSequence({
+            job,
+            files: artifactIndices,
+            loadOrigRgb: async (k) => sharp(path.join(frames, files[artifactIndices[k]])).removeAlpha().raw().toBuffer(),
+            loadLamaRgb: async (k) => loadPatch(artifactIndices[k]),
+            loadPrevRgb: async (k) => loadPatch(artifactIndices[k] - 1),
+            loadNextRgb: async (k) => loadPatch(artifactIndices[k] + 1),
+            saveCleanedRgb: async (k, rgbBuf) => {
+              await sharp(rgbBuf, { raw: { width: r.w, height: r.h, channels: 3 } })
+                .png()
+                .toFile(path.join(patches, files[artifactIndices[k]]));
+            },
+            binaryMask: est.maskBin,
+            frameW: r.w,
+            frameH: r.h,
+            skipModels: sharedSkipModels,
+            skipGhostCheck: true,
+          });
+          job.touchUp = summary;
+          return summary;
+        }
+        : undefined,
     });
     job.verification = {
       method: job.method,
       artifactsFound: res.artifactsFound,
       lamaPolished: res.lamaPolished,
+      touchUp: job.touchUp || null,
     };
+    printPerformanceReport(job, totalStartMs);
     return;
   } catch (err) {
     if (err?.cancelled) throw err;
@@ -593,8 +996,6 @@ module.exports = async function process_(job) {
     }
   }
 
-  // Opaque/colored/non-translucent watermarks go directly to Local LaMa ONNX with accurate cached mask.
-  // Unavailable cloud providers (Fal.ai absent, Runware skipped when credits unavailable) are bypassed.
   const reasons = [];
   if (runware.configured() && !runware.available()) {
     console.log(`[pipeline] Skipping Runware (${runware.disabledReason()}).`);
@@ -602,6 +1003,7 @@ module.exports = async function process_(job) {
   if (allowLama) {
     try {
       await runFrameInpaint(job, 'lama');
+      printPerformanceReport(job, totalStartMs);
       return;
     } catch (err) {
       if (err?.cancelled) throw err;
@@ -614,6 +1016,7 @@ module.exports = async function process_(job) {
 
   if (allowDelogo) {
     await runDelogo(job, `${reasons.join('; ')} — used free local FFmpeg delogo`);
+    printPerformanceReport(job, totalStartMs);
     return;
   }
   throw new Error(reasons.join('; ') || 'No removal provider is available.');

@@ -611,8 +611,15 @@ function verifyUnblendFrame(rawRgb, cleanedRgb, est, w, h) {
     origAbs /= 3;
     cleanAbs /= 3;
 
-    // Ignore contour pairs straddling a strong background object edge of opposite polarity.
+    // Ignore contour pairs straddling a strong background object edge of opposite polarity
+    // or a sharp crossing edge where Smart Unblend already removed the watermark cleanly.
     if (sign * origDiff < 8) continue;
+    const gIn = (
+      Math.abs(cleanedRgb[ip] - cleanedRgb[ip + 3]) +
+      Math.abs(cleanedRgb[ip + 1] - cleanedRgb[ip + 4]) +
+      Math.abs(cleanedRgb[ip + 2] - cleanedRgb[ip + 5])
+    ) / 3;
+    if (gIn > 22 && Math.abs(cleanDiff) < Math.abs(origDiff) * 0.45) continue;
     validPairs++;
     const aligned = sign * cleanDiff;
     absOrigSum += origAbs;
@@ -620,7 +627,7 @@ function verifyUnblendFrame(rawRgb, cleanedRgb, est, w, h) {
     if (aligned > 0) alignedSum += aligned;
 
     const ratio = aligned / Math.max(8, sign * origDiff);
-    if (aligned > 6.5 && aligned <= sign * origDiff + 10 && ratio > 0.14) {
+    if (aligned > 6.5 && aligned <= sign * origDiff + 10 && ratio > 0.16) {
       flaggedPairs++;
       marked.add(pIn);
     }
@@ -633,10 +640,13 @@ function verifyUnblendFrame(rawRgb, cleanedRgb, est, w, h) {
   const hasWhitePatch = whitePatchCount >= 12 && whitePatchRatio >= 0.015;
   const hasBlur = ringGrad > 4.0 && coreGrad < ringGrad * 0.35;
   const hasTextureLoss = ringTex > 3.5 && coreTex < ringTex * 0.28;
-  const hasGhostOrRemaining = validPairs > 0 && (
-    (flaggedPairs >= Math.max(8, Math.round(validPairs * 0.08)) && edgeResidual >= 3.0) ||
-    (edgeResidual >= 5.5 && reductionAfter < 0.85) ||
-    residualFraction >= 0.20
+  // Require meaningful unremoved watermark residual before invoking LaMa (avoids blurry smears
+  // on crisp frames and busy natural textures like petals/foliage where Smart Unblend already
+  // removed the watermark cleanly). White patches, blur, and texture loss always trigger cleanup.
+  const hasGhostOrRemaining = validPairs > 0 && reductionAfter < 0.72 && (
+    (flaggedPairs >= Math.max(12, Math.round(validPairs * 0.22)) && edgeResidual >= 7.5) ||
+    (edgeResidual >= 10.5 && reductionAfter < 0.62) ||
+    residualFraction >= 0.42
   );
 
   const reasons = [];
@@ -658,10 +668,11 @@ function verifyUnblendFrame(rawRgb, cleanedRgb, est, w, h) {
     };
   }
 
-  // Build localized artifact sub-mask covering only the damaged pixels (full mask only if widespread).
+  // Build artifact mask covering the watermark cleanly when genuinely damaged — never feed a hollow
+  // partial contour-ring mask into LaMa (which smears adjacent background colors across sharp edges).
   let pixelCount = 0;
-  const useWholeMask = residualFraction >= 0.45 || hasBlur || hasTextureLoss || whitePatchRatio >= 0.35;
-  if (useWholeMask) {
+  const isolatedWhitePatch = hasWhitePatch && !hasGhostOrRemaining && !hasBlur && !hasTextureLoss && whitePatchRatio < 0.35;
+  if (!isolatedWhitePatch) {
     if (est.maskInside?.length) {
       for (const p of est.maskInside) {
         artifactMask[p] = 255;
@@ -676,7 +687,7 @@ function verifyUnblendFrame(rawRgb, cleanedRgb, est, w, h) {
       }
     }
   } else {
-    const spread = 6;
+    const spread = 4;
     for (const p of marked) {
       const py = (p / w) | 0;
       const px = p - py * w;
